@@ -1,6 +1,9 @@
 use std::path::{Path, PathBuf};
 
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
 pub enum RuntimeMode {
@@ -48,6 +51,142 @@ impl RuntimePlan {
 pub enum AppError {
     #[error("invalid runtime plan: {0}")]
     InvalidRuntimePlan(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationSummary {
+    pub id: Uuid,
+    pub title: String,
+    pub version: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub active_run: Option<ActiveRun>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveRun {
+    pub run_id: Uuid,
+    pub state: String,
+    pub revision: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RunRequest {
+    #[serde(default = "send_request_kind")]
+    pub kind: String,
+    pub client_request_id: Uuid,
+    pub expected_conversation_version: i64,
+    pub expected_provider_revision: Option<i64>,
+    pub expected_model_route_revision: Option<i64>,
+    pub draft_version: Option<i64>,
+    pub text: String,
+}
+
+fn send_request_kind() -> String {
+    "send".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AcceptedRun {
+    pub run_id: Uuid,
+    pub turn_id: Uuid,
+    pub state: String,
+    pub revision: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RunSnapshot {
+    pub run_id: Uuid,
+    pub turn_id: Uuid,
+    pub conversation_id: Uuid,
+    pub attempt_no: i64,
+    pub state: String,
+    pub dispatch_state: String,
+    pub revision: i64,
+    pub text: String,
+    pub error_code: Option<String>,
+    pub created_at: i64,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationTurn {
+    pub id: Uuid,
+    pub turn_no: i64,
+    pub user_text: String,
+    pub selected_run_id: Option<Uuid>,
+    pub runs: Vec<RunSnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RunEvent {
+    pub epoch: Uuid,
+    pub run_id: Uuid,
+    pub base_revision: i64,
+    pub revision: i64,
+    pub kind: RunEventKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RunEventKind {
+    Delta {
+        text_delta: String,
+    },
+    State {
+        state: String,
+        dispatch_state: String,
+    },
+    Terminal {
+        snapshot: Box<RunSnapshot>,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    #[error("invalid chat request")]
+    InvalidRequest,
+    #[error("resource was not found")]
+    NotFound,
+    #[error("resource version does not match")]
+    VersionConflict,
+    #[error("idempotency key was reused with different input")]
+    IdempotencyConflict,
+    #[error("the active run limit was reached")]
+    RunLimitReached,
+    #[error("a run is already active for this conversation")]
+    RunActive,
+    #[error("workspace storage failed: {0}")]
+    Storage(String),
+}
+
+#[async_trait]
+pub trait RunService: Send + Sync {
+    async fn data_version(&self) -> Result<u64, RunError>;
+    async fn list_conversations(&self) -> Result<Vec<ConversationSummary>, RunError>;
+    async fn list_turns(&self, conversation_id: Uuid) -> Result<Vec<ConversationTurn>, RunError>;
+    async fn create_conversation(&self) -> Result<ConversationSummary, RunError>;
+    async fn accept_run(
+        &self,
+        conversation_id: Uuid,
+        request: RunRequest,
+    ) -> Result<RunSnapshot, RunError>;
+    async fn get_run(&self, run_id: Uuid) -> Result<RunSnapshot, RunError>;
+    async fn get_run_by_request(
+        &self,
+        conversation_id: Uuid,
+        client_request_id: Uuid,
+    ) -> Result<RunSnapshot, RunError>;
+    async fn stop_run(&self, run_id: Uuid) -> Result<RunSnapshot, RunError>;
+    fn subscribe(&self, run_id: Uuid) -> Option<broadcast::Receiver<RunEvent>>;
 }
 
 #[cfg(test)]

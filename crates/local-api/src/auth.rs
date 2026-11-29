@@ -247,11 +247,19 @@ impl AuthService {
     }
 
     pub fn meta_response(&self, scope: AccessScope) -> crate::MetaResponse {
+        self.meta_response_with_data_version(scope, self.data_version)
+    }
+
+    pub fn meta_response_with_data_version(
+        &self,
+        scope: AccessScope,
+        data_version: u64,
+    ) -> crate::MetaResponse {
         crate::MetaResponse {
             workspace_id: self.workspace_id,
             epoch: self.epoch,
             api_version: "v1",
-            data_version: self.data_version,
+            data_version,
             access_scope: scope,
         }
     }

@@ -4,7 +4,9 @@ AnyChat 是一个本地优先的 AI 聊天工具，采用 Rust、React 和 SQLit
 
 ## 开发
 
-DEV-01 工程骨架、DEV-02 桌面/服务启动和 DEV-03 文件型工作区已接入。Launcher 持有服务模式 Runtime，Tauri App 持有桌面 Runtime。两种模式使用同一工作区路径、操作系统独占锁、SQLite 数据库和 HTTP 启动授权。
+DEV-01 工程骨架、DEV-02 桌面/服务启动和 DEV-03 文件型工作区已接入。DEV-04 已打通模拟聊天、任务持久化、停止控制与实时观察基础链路。模拟助手用于验证本地任务流程，真实 Provider 按 DEV-05 接入。
+
+Launcher 持有服务模式 Runtime，Tauri App 持有桌面 Runtime。两种模式使用同一工作区路径、操作系统独占锁、SQLite 数据库和 HTTP 启动授权。桌面或服务入口打开后可创建会话、发送消息并恢复已经提交的对话记录。
 
 ```powershell
 pnpm install

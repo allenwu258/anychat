@@ -1,0 +1,206 @@
+export type ActiveRun = {
+  runId: string;
+  state: string;
+  revision: number;
+};
+
+export type ConversationSummary = {
+  id: string;
+  title: string;
+  version: number;
+  createdAt: number;
+  updatedAt: number;
+  activeRun: ActiveRun | null;
+};
+
+export type RunSnapshot = {
+  runId: string;
+  turnId: string;
+  conversationId: string;
+  attemptNo: number;
+  state: string;
+  dispatchState: string;
+  revision: number;
+  text: string;
+  errorCode: string | null;
+  createdAt: number;
+  startedAt: number | null;
+  finishedAt: number | null;
+};
+
+export type ConversationTurn = {
+  id: string;
+  turnNo: number;
+  userText: string;
+  selectedRunId: string | null;
+  runs: RunSnapshot[];
+};
+
+export type AcceptedRun = {
+  runId: string;
+  turnId: string;
+  state: string;
+  revision: number;
+};
+
+export type ApiErrorBody = {
+  code: string;
+  message: string;
+};
+
+const sessionTokenKey = 'anychat.sessionToken';
+
+export async function api<T>(path: string, epoch: string, init: RequestInit = {}): Promise<T> {
+  const token = window.sessionStorage.getItem(sessionTokenKey);
+  if (!token) throw new Error('本地会话已失效，请重新授权。');
+
+  const headers = new Headers(init.headers);
+  headers.set('Authorization', `Bearer ${token}`);
+  if (init.body) headers.set('Content-Type', 'application/json');
+  if (init.method && init.method !== 'GET') headers.set('X-Workspace-Epoch', epoch);
+
+  const response = await fetch(path, { ...init, headers });
+  if (!response.ok) {
+    const error = (await response.json().catch(() => null)) as ApiErrorBody | null;
+    throw new Error(error?.message ?? '请求未能完成，请重试。');
+  }
+  if (response.status === 204) return undefined as T;
+  return (await response.json()) as T;
+}
+
+export async function watchRun(
+  runId: string,
+  epoch: string,
+  signal: AbortSignal,
+  onSnapshot: (snapshot: RunSnapshot) => void,
+  onDelta: (delta: string, revision: number) => void,
+  onState: (state: string, revision: number) => void,
+  onSessionExpired: () => void,
+): Promise<void> {
+  while (!signal.aborted) {
+    try {
+      const token = window.sessionStorage.getItem(sessionTokenKey);
+      if (!token) return;
+      const response = await fetch(`/api/v1/runs/${runId}/events`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'text/event-stream',
+        },
+        signal,
+      });
+      if (response.status === 401) {
+        window.sessionStorage.removeItem(sessionTokenKey);
+        onSessionExpired();
+        return;
+      }
+      if (!response.ok || !response.body) throw new Error('无法连接任务事件流。');
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let terminal = false;
+      while (!signal.aborted) {
+        const { value, done } = await reader.read();
+        buffer += decoder.decode(value, { stream: !done });
+        buffer = buffer.replaceAll('\r\n', '\n');
+        let boundary = buffer.indexOf('\n\n');
+        while (boundary >= 0) {
+          const frame = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          const eventName = frame.split('\n').find((line) => line.startsWith('event:'))?.slice(6).trim();
+          const data = frame
+            .split('\n')
+            .filter((line) => line.startsWith('data:'))
+            .map((line) => line.slice(5).trimStart())
+            .join('\n');
+          if (data) {
+            const payload = JSON.parse(data) as RunSnapshot & {
+              textDelta?: string;
+              baseRevision?: number;
+              dispatchState?: string;
+            };
+            if (eventName === 'snapshot' || eventName === 'terminal') {
+              onSnapshot(payload);
+              if (eventName === 'terminal') terminal = true;
+            } else if (eventName === 'delta' && payload.textDelta !== undefined) {
+              onDelta(payload.textDelta, payload.revision);
+            } else if (eventName === 'state') {
+              onState(payload.state, payload.revision);
+            }
+          }
+          boundary = buffer.indexOf('\n\n');
+        }
+        if (terminal || done) break;
+      }
+      await reader.cancel().catch(() => undefined);
+      if (terminal || signal.aborted) return;
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error instanceof DOMException && error.name === 'AbortError') return;
+    }
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 500));
+    if (signal.aborted) return;
+    const snapshot = await api<RunSnapshot>(`/api/v1/runs/${runId}`, epoch).catch(() => null);
+    if (snapshot) {
+      onSnapshot(snapshot);
+      if (isTerminal(snapshot.state)) return;
+    }
+  }
+}
+
+export async function watchWorkspace(
+  epoch: string,
+  signal: AbortSignal,
+  onChange: (eventName: string) => void,
+  onSessionExpired: () => void,
+): Promise<void> {
+  while (!signal.aborted) {
+    try {
+      const token = window.sessionStorage.getItem(sessionTokenKey);
+      if (!token) return;
+      const response = await fetch('/api/v1/workspace/events', {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'text/event-stream',
+        },
+        signal,
+      });
+      if (response.status === 401) {
+        window.sessionStorage.removeItem(sessionTokenKey);
+        onSessionExpired();
+        return;
+      }
+      if (!response.ok || !response.body) throw new Error('无法连接工作区事件流。');
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      while (!signal.aborted) {
+        const { value, done } = await reader.read();
+        buffer += decoder.decode(value, { stream: !done });
+        buffer = buffer.replaceAll('\r\n', '\n');
+        let boundary = buffer.indexOf('\n\n');
+        while (boundary >= 0) {
+          const frame = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          const eventName = frame.split('\n').find((line) => line.startsWith('event:'))?.slice(6).trim();
+          if (eventName === 'ready' || eventName === 'invalidate') onChange(eventName);
+          boundary = buffer.indexOf('\n\n');
+        }
+        if (done) break;
+      }
+      await reader.cancel().catch(() => undefined);
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error instanceof DOMException && error.name === 'AbortError') return;
+    }
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 500));
+    if (signal.aborted) return;
+    const snapshot = await api<ConversationSummary[]>('/api/v1/conversations', epoch).catch(() => null);
+    if (snapshot) onChange('invalidate');
+  }
+}
+
+export function isTerminal(state: string): boolean {
+  return ['succeeded', 'stopped', 'failed', 'interrupted'].includes(state);
+}

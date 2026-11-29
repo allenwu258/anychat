@@ -25,6 +25,7 @@ license = "MIT"
 authors = ["AnyChat contributors"]
 
 [workspace.dependencies]
+async-trait = "0.1"
 anychat-core = { path = "crates/core" }
 anychat-infra = { path = "crates/infra" }
 anychat-local-api = { path = "crates/local-api" }
@@ -46,6 +47,8 @@ sqlx = { version = "0.8", default-features = false, features = ["macros", "migra
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
+async-stream = "0.3"
+futures-core = "0.3"
 tauri = "2"
 tauri-build = "2"
 url = "2"

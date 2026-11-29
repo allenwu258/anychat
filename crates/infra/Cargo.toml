@@ -7,9 +7,13 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+anychat-core.workspace = true
+async-trait.workspace = true
 sqlx.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

@@ -1,23 +1,31 @@
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex as StdMutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use anychat_core::RunEvent;
 use sqlx::{
     migrate::{MigrateError, Migrator},
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
     Pool, Row, Sqlite, SqliteConnection, Transaction,
 };
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::{broadcast, Mutex, OwnedMutexGuard};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+mod runs;
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
 const DATABASE_FILE_NAME: &str = "anychat.sqlite3";
 const BUILTIN_ASSISTANT_NAME: &str = "通用助手";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_RUN_TEXT_BYTES: usize = 256 * 1024;
+const MAX_ACTIVE_RUNS: i64 = 3;
+const RUN_EVENT_CAPACITY: usize = 64;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct WorkspaceInfo {
@@ -82,6 +90,14 @@ pub struct Infrastructure {
     pool: Pool<Sqlite>,
     write_gate: Arc<Mutex<()>>,
     workspace_info: WorkspaceInfo,
+    run_events: Arc<StdMutex<HashMap<Uuid, broadcast::Sender<RunEvent>>>>,
+    run_cancellations: Arc<StdMutex<HashMap<Uuid, RunCancellation>>>,
+}
+
+#[derive(Debug, Clone)]
+struct RunCancellation {
+    token: CancellationToken,
+    stopped_by_user: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Debug)]
@@ -132,13 +148,17 @@ impl Infrastructure {
         validate_foreign_keys(&pool).await?;
         let workspace_info = initialize_workspace(&pool).await?;
 
-        Ok(Self {
+        let infrastructure = Self {
             workspace_root,
             database_path,
             pool,
             write_gate: Arc::new(Mutex::new(())),
             workspace_info,
-        })
+            run_events: Arc::new(StdMutex::new(HashMap::new())),
+            run_cancellations: Arc::new(StdMutex::new(HashMap::new())),
+        };
+        infrastructure.recover_interrupted_runs().await?;
+        Ok(infrastructure)
     }
 
     pub fn workspace_root(&self) -> &Path {

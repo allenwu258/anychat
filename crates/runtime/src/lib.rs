@@ -176,7 +176,8 @@ impl Runtime {
             ApiEntry::Desktop,
             RuntimeMode::Desktop.as_str(),
             [origin.clone()],
-        );
+        )
+        .with_run_service(Arc::new(infrastructure.clone()));
         let router = app_router(api_context.clone());
         let shutdown = CancellationToken::new();
         let server = spawn_plain_listener(listener, router, shutdown.clone())?;
@@ -259,18 +260,23 @@ impl Runtime {
             workspace_info.epoch,
             workspace_info.data_version as u64,
         );
+        let stream_limit = Arc::new(tokio::sync::Semaphore::new(8));
         let backend_context = ApiContext::new(
             auth.clone(),
             ApiEntry::Backend,
             RuntimeMode::Service.as_str(),
             [backend_origin.clone()],
-        );
+        )
+        .with_run_service(Arc::new(infrastructure.clone()))
+        .with_stream_limit(stream_limit.clone());
         let frontend_context = ApiContext::new(
             auth.clone(),
             ApiEntry::Frontend,
             RuntimeMode::Service.as_str(),
             frontend_origins.clone(),
         )
+        .with_run_service(Arc::new(infrastructure.clone()))
+        .with_stream_limit(stream_limit)
         .with_secure_transport(secure_transport);
 
         let shutdown = CancellationToken::new();
@@ -424,6 +430,7 @@ impl Runtime {
         for server in servers.drain(..) {
             let _ = tokio::time::timeout(Duration::from_secs(6), server.task).await;
         }
+        self.0.infrastructure.shutdown_runs().await;
         self.0.infrastructure.close().await;
         if let Ok(mut lock) = self.0.workspace_lock.lock() {
             lock.take();
@@ -715,6 +722,258 @@ mod tests {
         .await;
         assert!(authorized_missing_route.starts_with("HTTP/1.1 404"));
 
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn desktop_chat_api_persists_runs_and_streams_committed_events() {
+        let temporary = tempfile::tempdir().unwrap();
+        let runtime =
+            Runtime::start_desktop(RuntimePlan::desktop(temporary.path().join("workspace")))
+                .await
+                .unwrap();
+        let origin = runtime.desktop_origin().unwrap();
+        let ticket = runtime.issue_ticket(ApiEntry::Desktop, origin).unwrap();
+        let bootstrap = raw_http(
+            origin,
+            "POST",
+            "/api/v1/bootstrap",
+            &[("Origin", origin), ("Content-Type", "application/json")],
+            &serde_json::json!({ "ticket": ticket.token }).to_string(),
+        )
+        .await;
+        let bootstrap_body: serde_json::Value =
+            serde_json::from_str(bootstrap.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let token = bootstrap_body["sessionToken"].as_str().unwrap();
+        let epoch = bootstrap_body["epoch"].as_str().unwrap();
+        let authorization = format!("Bearer {token}");
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let url = Url::parse(origin).unwrap();
+        let host = url.host_str().unwrap();
+        let port = url.port().unwrap();
+        let mut workspace_stream = tokio::net::TcpStream::connect(format!("{host}:{port}"))
+            .await
+            .unwrap();
+        workspace_stream
+            .write_all(
+                format!(
+                    "GET /api/v1/workspace/events HTTP/1.1\r\nHost: {host}:{port}\r\nOrigin: {origin}\r\nAuthorization: {authorization}\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut workspace_bytes = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let mut chunk = [0_u8; 4096];
+                let read = workspace_stream.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0, "workspace event stream closed before ready");
+                workspace_bytes.extend_from_slice(&chunk[..read]);
+                if String::from_utf8_lossy(&workspace_bytes).contains("event: ready") {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        let conversation_response = raw_http(
+            origin,
+            "POST",
+            "/api/v1/conversations",
+            &[
+                ("Origin", origin),
+                ("Authorization", &authorization),
+                ("X-Workspace-Epoch", epoch),
+                ("Content-Type", "application/json"),
+            ],
+            "{}",
+        )
+        .await;
+        assert!(conversation_response.starts_with("HTTP/1.1 201"));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let mut chunk = [0_u8; 4096];
+                let read = workspace_stream.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0, "workspace event stream closed before invalidation");
+                workspace_bytes.extend_from_slice(&chunk[..read]);
+                if String::from_utf8_lossy(&workspace_bytes).contains("event: invalidate") {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        drop(workspace_stream);
+        let conversation_body: serde_json::Value =
+            serde_json::from_str(conversation_response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let conversation_id = conversation_body["id"].as_str().unwrap();
+
+        let request_id = uuid::Uuid::new_v4();
+        let run_body = serde_json::json!({
+            "kind": "send",
+            "clientRequestId": request_id,
+            "expectedConversationVersion": 1,
+            "expectedProviderRevision": 0,
+            "expectedModelRouteRevision": 0,
+            "text": "验证任务流式提交"
+        })
+        .to_string();
+        let accepted = raw_http(
+            origin,
+            "POST",
+            &format!("/api/v1/conversations/{conversation_id}/runs"),
+            &[
+                ("Origin", origin),
+                ("Authorization", &authorization),
+                ("X-Workspace-Epoch", epoch),
+                ("Content-Type", "application/json"),
+            ],
+            &run_body,
+        )
+        .await;
+        assert!(accepted.starts_with("HTTP/1.1 202"));
+        assert!(accepted.contains("location: /api/v1/runs/"));
+        let accepted_body: serde_json::Value =
+            serde_json::from_str(accepted.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let run_id = accepted_body["runId"].as_str().unwrap();
+
+        let events = raw_http(
+            origin,
+            "GET",
+            &format!("/api/v1/runs/{run_id}/events"),
+            &[
+                ("Origin", origin),
+                ("Authorization", &authorization),
+                ("Accept", "text/event-stream"),
+            ],
+            "",
+        )
+        .await;
+        assert!(events.starts_with("HTTP/1.1 200"));
+        assert!(events.contains("event: snapshot"));
+        assert!(events.contains("event: delta"));
+        assert!(events.contains("event: terminal"));
+
+        let turns = raw_http(
+            origin,
+            "GET",
+            &format!("/api/v1/conversations/{conversation_id}/turns"),
+            &[("Origin", origin), ("Authorization", &authorization)],
+            "",
+        )
+        .await;
+        assert!(turns.starts_with("HTTP/1.1 200"));
+        assert!(turns.contains("验证任务流式提交"));
+        assert!(turns.contains("succeeded"));
+        let meta = raw_http(
+            origin,
+            "GET",
+            "/api/v1/meta",
+            &[("Origin", origin), ("Authorization", &authorization)],
+            "",
+        )
+        .await;
+        let meta_body: serde_json::Value =
+            serde_json::from_str(meta.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert!(meta_body["dataVersion"].as_u64().unwrap() >= 4);
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn service_frontend_runs_a_persisted_mock_chat() {
+        let temporary = tempfile::tempdir().unwrap();
+        let runtime = Runtime::start_service(
+            RuntimePlan::service(temporary.path().join("workspace")),
+            ServiceListenerConfig {
+                backend_port: PortSelection::Automatic,
+                frontend_port: PortSelection::Automatic,
+                ..ServiceListenerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let origin = runtime
+            .frontend_origins()
+            .iter()
+            .find(|origin| origin.starts_with("http://127.0.0.1:"))
+            .unwrap();
+        let ticket = runtime.issue_ticket(ApiEntry::Frontend, origin).unwrap();
+        let bootstrap = raw_http(
+            origin,
+            "POST",
+            "/api/v1/bootstrap",
+            &[("Origin", origin), ("Content-Type", "application/json")],
+            &serde_json::json!({ "ticket": ticket.token }).to_string(),
+        )
+        .await;
+        let bootstrap_body: serde_json::Value =
+            serde_json::from_str(bootstrap.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let authorization = format!(
+            "Bearer {}",
+            bootstrap_body["sessionToken"].as_str().unwrap()
+        );
+        let epoch = bootstrap_body["epoch"].as_str().unwrap();
+        let conversation = raw_http(
+            origin,
+            "POST",
+            "/api/v1/conversations",
+            &[
+                ("Origin", origin),
+                ("Authorization", &authorization),
+                ("X-Workspace-Epoch", epoch),
+                ("Content-Type", "application/json"),
+            ],
+            "{}",
+        )
+        .await;
+        assert!(conversation.starts_with("HTTP/1.1 201"));
+        let conversation_body: serde_json::Value =
+            serde_json::from_str(conversation.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let conversation_id = conversation_body["id"].as_str().unwrap();
+        let request = serde_json::json!({
+            "kind": "send",
+            "clientRequestId": uuid::Uuid::new_v4(),
+            "expectedConversationVersion": 1,
+            "expectedProviderRevision": 0,
+            "expectedModelRouteRevision": 0,
+            "text": "服务模式聊天验证"
+        })
+        .to_string();
+        let accepted = raw_http(
+            origin,
+            "POST",
+            &format!("/api/v1/conversations/{conversation_id}/runs"),
+            &[
+                ("Origin", origin),
+                ("Authorization", &authorization),
+                ("X-Workspace-Epoch", epoch),
+                ("Content-Type", "application/json"),
+            ],
+            &request,
+        )
+        .await;
+        assert!(accepted.starts_with("HTTP/1.1 202"));
+        let accepted_body: serde_json::Value =
+            serde_json::from_str(accepted.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let run_id = accepted_body["runId"].as_str().unwrap();
+        let events = raw_http(
+            origin,
+            "GET",
+            &format!("/api/v1/runs/{run_id}/events"),
+            &[
+                ("Origin", origin),
+                ("Authorization", &authorization),
+                ("Accept", "text/event-stream"),
+            ],
+            "",
+        )
+        .await;
+        assert!(events.starts_with("HTTP/1.1 200"));
+        assert!(events.contains("event: terminal"));
+        assert!(events.contains("服务模式聊天验证"));
         runtime.shutdown().await;
     }
 
