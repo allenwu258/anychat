@@ -1,14 +1,12 @@
-use anychat_core::RuntimePlan;
-
 #[derive(Debug, Clone)]
 pub struct Infrastructure {
     workspace_root: std::path::PathBuf,
 }
 
 impl Infrastructure {
-    pub fn open(plan: &RuntimePlan) -> Self {
+    pub fn open(workspace_root: &std::path::Path) -> Self {
         Self {
-            workspace_root: plan.workspace_root.clone(),
+            workspace_root: workspace_root.to_path_buf(),
         }
     }
 

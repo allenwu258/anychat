@@ -76,6 +76,25 @@ h1 {
   font-size: 14px;
 }
 
+.status-starting {
+  color: #dce8ff;
+  background: rgba(83, 124, 235, 0.16);
+}
+
+.status-needs-ticket,
+.status-error {
+  color: #ffe1ce;
+  background: rgba(214, 112, 62, 0.16);
+}
+
+.workspace-id {
+  margin: 20px 0 0;
+  color: #929cad;
+  font-family: "IBM Plex Mono", Consolas, monospace;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
 .status-dot {
   width: 8px;
   height: 8px;

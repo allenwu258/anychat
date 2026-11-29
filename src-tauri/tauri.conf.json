@@ -4,21 +4,12 @@
   "version": "0.1.0",
   "identifier": "com.anychat.desktop",
   "build": {
-    "beforeDevCommand": "pnpm --filter @anychat/web dev",
+    "beforeDevCommand": "pnpm build:web",
     "beforeBuildCommand": "pnpm --filter @anychat/web build",
-    "devUrl": "http://localhost:5173",
     "frontendDist": "../web/dist"
   },
   "app": {
-    "windows": [
-      {
-        "title": "AnyChat",
-        "width": 1280,
-        "height": 800,
-        "minWidth": 360,
-        "minHeight": 480
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": "default-src 'self'; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:*"
     }

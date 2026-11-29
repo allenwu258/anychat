@@ -11,6 +11,10 @@ build = "build.rs"
 tauri-build.workspace = true
 
 [dependencies]
-anychat-core.workspace = true
 anychat-runtime.workspace = true
 tauri.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }

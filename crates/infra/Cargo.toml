@@ -7,4 +7,3 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
-anychat-core.workspace = true

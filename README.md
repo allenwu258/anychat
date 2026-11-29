@@ -4,7 +4,7 @@ AnyChat 是一个本地优先的 AI 聊天工具，采用 Rust、React 和 SQLit
 
 ## 开发
 
-DEV-01 已建立 Rust workspace、共享 React/Vite 前端、Tauri 桌面入口、Launcher 服务入口和共享 Runtime。
+DEV-01 工程骨架与 DEV-02 桌面/服务启动已接入。Launcher 持有服务模式 Runtime，Tauri App 持有桌面 Runtime。两种模式使用同一工作区路径、操作系统独占锁和 HTTP 启动授权。
 
 ```powershell
 pnpm install
@@ -17,4 +17,18 @@ Rust workspace 可单独检查，前端构建产物位于 `web/dist`，桌面入
 ```powershell
 pnpm tauri:dev
 cargo run -p anychat-launcher
+```
+
+Launcher 提供交互菜单，也可直接启动服务。服务默认只监听本机回环。指定局域网接口或全部 IPv4 接口时必须配置证书与私钥，服务页提供限时配对入口。
+
+```powershell
+cargo run -p anychat-launcher -- --mode service
+cargo run -p anychat-launcher -- --mode service --frontend-port auto --backend-port auto
+cargo run -p anychat-launcher -- --help
+```
+
+发布 Launcher 时先构建共享前端资源，再将资源编入独立服务可执行文件。
+
+```powershell
+pnpm launcher:build
 ```

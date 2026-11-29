@@ -1,18 +1,96 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::path::PathBuf;
+use std::{env, path::PathBuf};
 
-use anychat_core::RuntimePlan;
-use anychat_runtime::Runtime;
+use anychat_runtime::{default_workspace_root, ApiEntry, Runtime, RuntimePlan};
+use tauri::{WebviewUrl, WebviewWindowBuilder};
+use url::Url;
 
 fn main() {
-    let workspace_root = std::env::var_os("ANYCHAT_WORKSPACE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("workspace"));
-    let runtime = Runtime::new(RuntimePlan::desktop(workspace_root));
+    if let Err(error) = start() {
+        show_startup_error(&format!("AnyChat could not start.\n\n{error}"));
+        std::process::exit(1);
+    }
+}
 
+fn start() -> Result<(), Box<dyn std::error::Error>> {
+    let workspace = workspace_path()?;
+    let runtime =
+        tauri::async_runtime::block_on(Runtime::start_desktop(RuntimePlan::desktop(workspace)))?;
+    let origin = runtime
+        .desktop_origin()
+        .ok_or("desktop runtime did not create its web listener")?;
+    let ticket = runtime.issue_ticket(ApiEntry::Desktop, origin)?;
+    let page_url = Runtime::ticket_url(origin, &ticket.token)?;
+    let page_url = Url::parse(&page_url)?;
+
+    let runtime_on_exit = runtime.clone();
     tauri::Builder::default()
         .manage(runtime)
+        .setup(move |app| {
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(page_url.clone()))
+                .title("AnyChat")
+                .inner_size(1280.0, 800.0)
+                .min_inner_size(360.0, 480.0)
+                .build()?;
+            Ok(())
+        })
         .run(tauri::generate_context!())
-        .expect("error while running AnyChat desktop application");
+        .map_err(Box::<dyn std::error::Error>::from)?;
+
+    tauri::async_runtime::block_on(runtime_on_exit.shutdown());
+    Ok(())
+}
+
+fn workspace_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if let Some(workspace) = env::var_os("ANYCHAT_WORKSPACE") {
+        return Ok(PathBuf::from(workspace));
+    }
+    if let Some(data_dir) = env::var_os("ANYCHAT_DATA_DIR") {
+        return Ok(PathBuf::from(data_dir).join("workspace"));
+    }
+    let mut arguments = env::args().skip(1);
+    let mut workspace = None;
+    let mut data_dir = None;
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--workspace" => {
+                let path = arguments.next().ok_or("--workspace needs a value")?;
+                workspace = Some(PathBuf::from(path));
+            }
+            "--data-dir" => {
+                let path = arguments.next().ok_or("--data-dir needs a value")?;
+                data_dir = Some(PathBuf::from(path));
+            }
+            _ => return Err(format!("unknown desktop option {argument:?}").into()),
+        }
+    }
+    if let Some(workspace) = workspace {
+        return Ok(workspace);
+    }
+    if let Some(data_dir) = data_dir {
+        return Ok(data_dir.join("workspace"));
+    }
+    Ok(default_workspace_root()?)
+}
+
+fn show_startup_error(message: &str) {
+    #[cfg(windows)]
+    {
+        use std::{ffi::OsStr, os::windows::ffi::OsStrExt};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+        let message: Vec<u16> = OsStr::new(message).encode_wide().chain(Some(0)).collect();
+        let title: Vec<u16> = OsStr::new("AnyChat").encode_wide().chain(Some(0)).collect();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                message.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    eprintln!("{message}");
 }

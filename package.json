@@ -9,6 +9,7 @@
   "scripts": {
     "build": "pnpm --filter @anychat/web build",
     "build:web": "pnpm --filter @anychat/web build",
+    "launcher:build": "pnpm build:web && cargo build --release -p anychat-launcher",
     "check:web": "pnpm --filter @anychat/web check",
     "dev": "pnpm --filter @anychat/web dev",
     "tauri:dev": "tauri dev",
