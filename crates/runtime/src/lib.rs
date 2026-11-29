@@ -19,11 +19,11 @@ use axum_server::{tls_rustls::RustlsConfig, Handle as TlsHandle};
 use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use url::Url;
-use uuid::Uuid;
 
 use crate::workspace_lock::WorkspaceLock;
 
 pub use anychat_core::{RuntimeMode, RuntimePlan};
+pub use anychat_infra::WorkspaceInfo;
 pub use anychat_local_api::ApiEntry;
 
 const DEFAULT_FRONTEND_PORT: u16 = 47_383;
@@ -106,6 +106,8 @@ pub enum RuntimeError {
     },
     #[error("TLS configuration failed: {0}")]
     Tls(String),
+    #[error("workspace storage failed: {0}")]
+    Infrastructure(#[from] anychat_infra::InfrastructureError),
 }
 
 #[derive(Debug)]
@@ -156,11 +158,15 @@ impl Runtime {
         }
 
         let workspace_lock = acquire_workspace_lock(&plan)?;
-        let infrastructure = Infrastructure::open(workspace_lock.root());
-        let workspace_id = workspace_id(workspace_lock.root());
+        let infrastructure = Infrastructure::open(workspace_lock.root()).await?;
+        let workspace_id = infrastructure.workspace_info().id;
         let lock_path = workspace_lock.lock_path().to_path_buf();
-        let epoch = Uuid::new_v4();
-        let auth = AuthService::new(workspace_id, epoch);
+        let epoch = infrastructure.workspace_info().epoch;
+        let auth = AuthService::new_with_data_version(
+            workspace_id,
+            epoch,
+            infrastructure.workspace_info().data_version as u64,
+        );
 
         let listener = bind_listener(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))?;
         let address = listener.local_addr().map_err(RuntimeError::Workspace)?;
@@ -213,12 +219,7 @@ impl Runtime {
         }
 
         let workspace_lock = acquire_workspace_lock(&plan)?;
-        let infrastructure = Infrastructure::open(workspace_lock.root());
-        let workspace_id = workspace_id(workspace_lock.root());
         let lock_path = workspace_lock.lock_path().to_path_buf();
-        let epoch = Uuid::new_v4();
-        let auth = AuthService::new(workspace_id, epoch);
-
         let backend_port = config.backend_port.selected_port(DEFAULT_BACKEND_PORT);
         let backend_listener = bind_listener(SocketAddr::new(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -228,13 +229,6 @@ impl Runtime {
             .local_addr()
             .map_err(RuntimeError::Workspace)?;
         let backend_origin = origin_for_address(backend_address, "http");
-        let backend_context = ApiContext::new(
-            auth.clone(),
-            ApiEntry::Backend,
-            RuntimeMode::Service.as_str(),
-            [backend_origin.clone()],
-        );
-
         let frontend_port = config.frontend_port.selected_port(DEFAULT_FRONTEND_PORT);
         let frontend_listener =
             bind_listener(SocketAddr::new(IpAddr::V4(frontend_ip), frontend_port))?;
@@ -247,13 +241,7 @@ impl Runtime {
             "http"
         };
         let frontend_origins = frontend_origins(frontend_address, frontend_scheme)?;
-        let frontend_context = ApiContext::new(
-            auth.clone(),
-            ApiEntry::Frontend,
-            RuntimeMode::Service.as_str(),
-            frontend_origins.clone(),
-        )
-        .with_secure_transport(config.tls.is_some());
+        let secure_transport = config.tls.is_some();
 
         let tls_config = match config.tls {
             Some(files) => Some(
@@ -263,6 +251,27 @@ impl Runtime {
             ),
             None => None,
         };
+
+        let infrastructure = Infrastructure::open(workspace_lock.root()).await?;
+        let workspace_info = infrastructure.workspace_info();
+        let auth = AuthService::new_with_data_version(
+            workspace_info.id,
+            workspace_info.epoch,
+            workspace_info.data_version as u64,
+        );
+        let backend_context = ApiContext::new(
+            auth.clone(),
+            ApiEntry::Backend,
+            RuntimeMode::Service.as_str(),
+            [backend_origin.clone()],
+        );
+        let frontend_context = ApiContext::new(
+            auth.clone(),
+            ApiEntry::Frontend,
+            RuntimeMode::Service.as_str(),
+            frontend_origins.clone(),
+        )
+        .with_secure_transport(secure_transport);
 
         let shutdown = CancellationToken::new();
         let backend_task = spawn_plain_listener(
@@ -302,6 +311,10 @@ impl Runtime {
 
     pub fn workspace_root(&self) -> &Path {
         self.0.infrastructure.workspace_root()
+    }
+
+    pub fn workspace_info(&self) -> &WorkspaceInfo {
+        self.0.infrastructure.workspace_info()
     }
 
     pub fn lock_path(&self) -> &Path {
@@ -411,6 +424,7 @@ impl Runtime {
         for server in servers.drain(..) {
             let _ = tokio::time::timeout(Duration::from_secs(6), server.task).await;
         }
+        self.0.infrastructure.close().await;
         if let Ok(mut lock) = self.0.workspace_lock.lock() {
             lock.take();
         }
@@ -538,10 +552,6 @@ fn origin_for_address(address: SocketAddr, scheme: &str) -> String {
         .ascii_serialization()
 }
 
-fn workspace_id(root: &Path) -> Uuid {
-    Uuid::new_v5(&Uuid::NAMESPACE_OID, root.to_string_lossy().as_bytes())
-}
-
 fn host_is_loopback(host: url::Host<&str>) -> bool {
     match host {
         url::Host::Ipv4(address) => address.is_loopback(),
@@ -564,6 +574,7 @@ mod tests {
                 .unwrap();
         let origin = runtime.desktop_origin().unwrap();
         assert!(origin.starts_with("http://127.0.0.1:"));
+        let workspace_info = runtime.workspace_info().clone();
 
         assert!(http_status(origin).await.starts_with("HTTP/1.1 200"));
         assert!(matches!(
@@ -576,7 +587,39 @@ mod tests {
             Runtime::start_desktop(RuntimePlan::desktop(temporary.path().join("workspace")))
                 .await
                 .unwrap();
+        assert_eq!(reopened.workspace_info(), &workspace_info);
         reopened.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn failed_storage_startup_releases_the_workspace_lock() {
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace = temporary.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("anychat.sqlite3"), b"invalid sqlite file").unwrap();
+
+        let result = Runtime::start_desktop(RuntimePlan::desktop(&workspace)).await;
+        assert!(matches!(result, Err(RuntimeError::Infrastructure(_))));
+        assert!(WorkspaceLock::acquire(&workspace).is_ok());
+    }
+
+    #[tokio::test]
+    async fn service_port_conflict_is_reported_before_opening_the_database() {
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace = temporary.path().join("workspace");
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = occupied.local_addr().unwrap().port();
+        let config = ServiceListenerConfig {
+            backend_port: PortSelection::Fixed(port),
+            frontend_port: PortSelection::Automatic,
+            ..ServiceListenerConfig::default()
+        };
+
+        let result = Runtime::start_service(RuntimePlan::service(&workspace), config).await;
+        assert!(matches!(result, Err(RuntimeError::Listener { .. })));
+        assert!(!workspace.join("anychat.sqlite3").exists());
+        assert!(WorkspaceLock::acquire(&workspace).is_ok());
+        drop(occupied);
     }
 
     #[tokio::test]
@@ -587,6 +630,7 @@ mod tests {
                 .await
                 .unwrap();
         let origin = runtime.desktop_origin().unwrap();
+        let workspace_info = runtime.workspace_info().clone();
         let ticket = runtime.issue_ticket(ApiEntry::Desktop, origin).unwrap();
         let body = serde_json::json!({ "ticket": ticket.token }).to_string();
         let foreign = raw_http(
@@ -652,6 +696,9 @@ mod tests {
         .await;
         assert!(meta.starts_with("HTTP/1.1 200"));
         assert!(meta.contains("\"accessScope\":\"local_admin\""));
+        assert!(meta.contains(&format!("\"workspaceId\":\"{}\"", workspace_info.id)));
+        assert!(meta.contains(&format!("\"epoch\":\"{}\"", workspace_info.epoch)));
+        assert!(meta.contains("\"dataVersion\":1"));
 
         let authorized_missing_route = raw_http(
             origin,
@@ -713,6 +760,7 @@ mod tests {
 
     #[tokio::test]
     async fn service_tls_frontend_accepts_a_trusted_loopback_handshake() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let temporary = tempfile::tempdir().unwrap();
         let certificate_path = temporary.path().join("test-cert.pem");
         let key_path = temporary.path().join("test-key.pem");

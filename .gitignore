@@ -1,4 +1,9 @@
 /docs/
+/workspace/
+.anychat.lock
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
 
 # Rust build output
 /target/

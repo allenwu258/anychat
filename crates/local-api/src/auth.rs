@@ -104,14 +104,20 @@ pub struct AuthService {
     state: Arc<Mutex<AuthState>>,
     workspace_id: Uuid,
     epoch: Uuid,
+    data_version: u64,
 }
 
 impl AuthService {
     pub fn new(workspace_id: Uuid, epoch: Uuid) -> Self {
+        Self::new_with_data_version(workspace_id, epoch, 1)
+    }
+
+    pub fn new_with_data_version(workspace_id: Uuid, epoch: Uuid, data_version: u64) -> Self {
         Self {
             state: Arc::new(Mutex::new(AuthState::default())),
             workspace_id,
             epoch,
+            data_version,
         }
     }
 
@@ -245,7 +251,7 @@ impl AuthService {
             workspace_id: self.workspace_id,
             epoch: self.epoch,
             api_version: "v1",
-            data_version: 0,
+            data_version: self.data_version,
             access_scope: scope,
         }
     }
