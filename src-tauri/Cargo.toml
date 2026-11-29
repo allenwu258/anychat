@@ -1,0 +1,16 @@
+[package]
+name = "anychat-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+build = "build.rs"
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+anychat-core.workspace = true
+anychat-runtime.workspace = true
+tauri.workspace = true

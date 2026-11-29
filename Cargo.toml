@@ -1,0 +1,37 @@
+[workspace]
+members = [
+    "crates/core",
+    "crates/infra",
+    "crates/local-api",
+    "crates/runtime",
+    "apps/anychat-launcher",
+    "src-tauri",
+]
+default-members = [
+    "crates/core",
+    "crates/infra",
+    "crates/local-api",
+    "crates/runtime",
+    "apps/anychat-launcher",
+    "src-tauri",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+license = "MIT"
+authors = ["AnyChat contributors"]
+
+[workspace.dependencies]
+anychat-core = { path = "crates/core" }
+anychat-infra = { path = "crates/infra" }
+anychat-local-api = { path = "crates/local-api" }
+anychat-runtime = { path = "crates/runtime" }
+
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tauri = "2"
+tauri-build = "2"

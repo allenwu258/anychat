@@ -1,0 +1,18 @@
+/docs/
+
+# Rust build output
+/target/
+
+# JavaScript dependencies and build output
+/node_modules/
+/web/node_modules/
+/web/dist/
+
+# Local tooling state
+.pnpm-store/
+.env
+.env.*
+!.env.example
+
+# Tauri generated files
+/src-tauri/gen/

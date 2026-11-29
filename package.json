@@ -1,0 +1,22 @@
+{
+  "name": "anychat",
+  "private": true,
+  "version": "0.1.0",
+  "packageManager": "pnpm@11.25.0",
+  "engines": {
+    "node": ">=24.18.0 <25"
+  },
+  "scripts": {
+    "build": "pnpm --filter @anychat/web build",
+    "build:web": "pnpm --filter @anychat/web build",
+    "check:web": "pnpm --filter @anychat/web check",
+    "dev": "pnpm --filter @anychat/web dev",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "tauri build",
+    "check:rust": "cargo fmt --all -- --check && cargo check --workspace && cargo clippy --workspace --all-targets -- -D warnings",
+    "check": "pnpm check:web && pnpm check:rust"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.8.4"
+  }
+}
