@@ -9,6 +9,7 @@ use getrandom::fill;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -74,6 +75,8 @@ pub struct IssuedTicket {
 pub struct SessionClaims {
     pub scope: AccessScope,
     pub cancellation: CancellationToken,
+    pub(crate) id: Uuid,
+    pub(crate) epoch: Uuid,
 }
 
 #[derive(Debug)]
@@ -86,6 +89,7 @@ struct TicketRecord {
 
 #[derive(Debug)]
 struct SessionRecord {
+    id: Uuid,
     entry: ApiEntry,
     origin: String,
     scope: AccessScope,
@@ -93,18 +97,19 @@ struct SessionRecord {
     cancellation: CancellationToken,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct AuthState {
     tickets: HashMap<[u8; 32], TicketRecord>,
     sessions: HashMap<[u8; 32], SessionRecord>,
+    epoch: Uuid,
+    data_version: u64,
 }
 
 #[derive(Debug, Clone)]
 pub struct AuthService {
     state: Arc<Mutex<AuthState>>,
     workspace_id: Uuid,
-    epoch: Uuid,
-    data_version: u64,
+    pub(crate) mutations: Arc<RwLock<()>>,
 }
 
 impl AuthService {
@@ -114,10 +119,14 @@ impl AuthService {
 
     pub fn new_with_data_version(workspace_id: Uuid, epoch: Uuid, data_version: u64) -> Self {
         Self {
-            state: Arc::new(Mutex::new(AuthState::default())),
+            state: Arc::new(Mutex::new(AuthState {
+                tickets: HashMap::new(),
+                sessions: HashMap::new(),
+                epoch,
+                data_version,
+            })),
             workspace_id,
-            epoch,
-            data_version,
+            mutations: Arc::new(RwLock::new(())),
         }
     }
 
@@ -165,6 +174,7 @@ impl AuthService {
         state.sessions.insert(
             digest(&session_token),
             SessionRecord {
+                id: Uuid::new_v4(),
                 entry,
                 origin: record.origin,
                 scope: record.scope,
@@ -176,7 +186,7 @@ impl AuthService {
         Ok(BootstrapResponse {
             session_token,
             workspace_id: self.workspace_id,
-            epoch: self.epoch,
+            epoch: state.epoch,
             api_version: "v1",
         })
     }
@@ -200,6 +210,8 @@ impl AuthService {
         Ok(SessionClaims {
             scope: record.scope,
             cancellation: record.cancellation.clone(),
+            id: record.id,
+            epoch: state.epoch,
         })
     }
 
@@ -235,19 +247,21 @@ impl AuthService {
     }
 
     pub fn revoke_all(&self) -> usize {
-        self.state.lock().map_or(0, |mut state| {
-            let count = state.sessions.len();
-            for session in state.sessions.values() {
-                session.cancellation.cancel();
-            }
-            state.sessions.clear();
-            state.tickets.clear();
-            count
-        })
+        self.state
+            .lock()
+            .map_or(0, |mut state| revoke_all(&mut state))
+    }
+
+    pub(crate) fn rotate_workspace(&self, epoch: Uuid, data_version: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        revoke_all(&mut state);
+        state.epoch = epoch;
+        state.data_version = data_version;
     }
 
     pub fn meta_response(&self, scope: AccessScope) -> crate::MetaResponse {
-        self.meta_response_with_data_version(scope, self.data_version)
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        self.meta(scope, state.epoch, state.data_version)
     }
 
     pub fn meta_response_with_data_version(
@@ -255,9 +269,13 @@ impl AuthService {
         scope: AccessScope,
         data_version: u64,
     ) -> crate::MetaResponse {
+        self.meta(scope, self.epoch(), data_version)
+    }
+
+    fn meta(&self, scope: AccessScope, epoch: Uuid, data_version: u64) -> crate::MetaResponse {
         crate::MetaResponse {
             workspace_id: self.workspace_id,
-            epoch: self.epoch,
+            epoch,
             api_version: "v1",
             data_version,
             access_scope: scope,
@@ -265,8 +283,21 @@ impl AuthService {
     }
 
     pub fn epoch(&self) -> Uuid {
-        self.epoch
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .epoch
     }
+}
+
+fn revoke_all(state: &mut AuthState) -> usize {
+    let count = state.sessions.len();
+    for session in state.sessions.values() {
+        session.cancellation.cancel();
+    }
+    state.sessions.clear();
+    state.tickets.clear();
+    count
 }
 
 fn random_token() -> Result<String, AuthError> {

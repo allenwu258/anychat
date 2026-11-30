@@ -551,7 +551,7 @@ pub(crate) fn clean_label(value: &str, max_chars: usize) -> Result<String, Works
     Ok(value.to_owned())
 }
 
-fn name_key(name: &str) -> String {
+pub(crate) fn name_key(name: &str) -> String {
     name.nfc().case_fold().nfc().collect()
 }
 fn id_text(id: Option<Uuid>) -> Option<String> {

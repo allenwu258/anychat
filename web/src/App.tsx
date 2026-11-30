@@ -17,6 +17,7 @@ import { CopyText, MessageMarkdown } from './features/runs/MessageMarkdown';
 import { useChatDrafts } from './features/runs/useChatDrafts';
 import { Page, WorkspaceNavigation, WorkspaceScope } from './features/workspace/WorkspaceNavigation';
 import { downloadMarkdown, SearchHit, WorkspaceSearch } from './features/workspace/WorkspaceSearch';
+import { RestoreResult, WorkspaceBackup } from './features/workspace/WorkspaceBackup';
 
 type RuntimeMeta = {
   runtimeMode: 'desktop' | 'service';
@@ -91,6 +92,8 @@ function App() {
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [backupOpen, setBackupOpen] = useState(false);
+  const [restoreResult, setRestoreResult] = useState<RestoreResult | null>(null);
   const [modelRoutes, setModelRoutes] = useState<ModelRoute[]>([]);
   const [chatSettingsOpen, setChatSettingsOpen] = useState(false);
   const [preferences, setPreferences] = useState<ChatPreferences | null>(null);
@@ -114,6 +117,11 @@ function App() {
 
   useEffect(() => {
     const controller = new AbortController();
+    const reopenWithTicket = () => {
+      if (new URLSearchParams(window.location.hash.slice(1)).has('ticket')) {
+        window.location.reload();
+      }
+    };
 
     async function initialize() {
       try {
@@ -160,8 +168,12 @@ function App() {
       }
     }
 
+    window.addEventListener('hashchange', reopenWithTicket);
     queueMicrotask(() => { if (!controller.signal.aborted) void initialize(); });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      window.removeEventListener('hashchange', reopenWithTicket);
+    };
   }, []);
 
   const conversationQuery = useMemo(() => {
@@ -690,6 +702,10 @@ function App() {
             {statusText}
           </div>
           {session.status === 'error' && <p className="error-message">{session.message}</p>}
+          {session.status === 'needs-ticket' && <p role="status">
+            {restoreResult ? `恢复完成，已恢复 ${restoreResult.counts.conversations} 个对话。远程推理已关闭。请重新打开桌面应用，或从启动器获取新链接。`
+              : '请重新打开桌面应用，或从启动器获取新链接。'}
+          </p>}
         </section>
       </main>
     );
@@ -734,6 +750,7 @@ function App() {
         {session.meta.accessScope === 'local_admin' && <button className="sidebar-settings-button" onClick={() => setSettingsOpen(true)}>
           <span aria-hidden="true">⚙</span> Provider 与模型
         </button>}
+        {session.meta.accessScope === 'local_admin' && <button type="button" className="sidebar-settings-button" onClick={() => setBackupOpen(true)}>备份与恢复</button>}
         <div className="conversation-list">
           <WorkspaceNavigation epoch={session.meta.epoch} scope={scope} folderId={folderId}
             archived={archivedFolder} onArchived={(value) => { setArchivedFolder(value); setConversationCursor(null); setConversations([]); }}
@@ -793,6 +810,13 @@ function App() {
           </button>}
         </header>
 
+        {backupOpen && <WorkspaceBackup epoch={session.meta.epoch} onClose={() => setBackupOpen(false)} onRestored={(result) => {
+          window.sessionStorage.removeItem(sessionTokenKey);
+          window.history.replaceState(null, '', window.location.pathname);
+          setRestoreResult(result);
+          setBackupOpen(false);
+          setSession({ status: 'needs-ticket' });
+        }} />}
         {searchOpen && <WorkspaceSearch epoch={session.meta.epoch} scope={scope} folderId={folderId}
           initialArchived={scope === 'archive' || archivedFolder} onOpen={openSearchHit} onClose={() => setSearchOpen(false)} />}
         {searchHit?.turnId && <div className="search-location">

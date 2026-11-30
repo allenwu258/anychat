@@ -876,6 +876,31 @@ impl Infrastructure {
                 self.clean_queued_credentials(provider_id).await;
             }
         }
+        self.clean_orphaned_credentials().await;
+    }
+
+    pub(crate) async fn clean_orphaned_credentials(&self) {
+        let Ok(slots) = sqlx::query_scalar::<_, String>(
+            "SELECT slot_id FROM credential_cleanup WHERE slot_id NOT IN (SELECT id FROM credential_slots)",
+        )
+        .fetch_all(&self.pool)
+        .await else {
+            return;
+        };
+        for slot in slots {
+            if Uuid::parse_str(&slot).is_ok_and(|id| self.remove_credential(id)) {
+                if let Ok(mut write) = self.begin_write().await {
+                    if sqlx::query("DELETE FROM credential_cleanup WHERE slot_id = ? AND slot_id NOT IN (SELECT id FROM credential_slots)")
+                        .bind(slot)
+                        .execute(write.connection())
+                        .await
+                        .is_ok()
+                    {
+                        let _ = write.commit().await;
+                    }
+                }
+            }
+        }
     }
 
     async fn load_provider(&self, id: Uuid) -> Result<StoredProvider, ProviderError> {
@@ -1065,7 +1090,7 @@ impl Infrastructure {
             .ok_or(ProviderError::CredentialMissing)
     }
 
-    fn credential_for_slot(&self, slot_id: Uuid) -> Option<(String, bool)> {
+    pub(crate) fn credential_for_slot(&self, slot_id: Uuid) -> Option<(String, bool)> {
         if let Some(secret) = read_system_credential(slot_id) {
             return Some((secret, true));
         }
@@ -1164,7 +1189,9 @@ impl Infrastructure {
     }
 }
 
-fn validate_provider_write(value: ProviderWrite) -> Result<ProviderWrite, ProviderError> {
+pub(crate) fn validate_provider_write(
+    value: ProviderWrite,
+) -> Result<ProviderWrite, ProviderError> {
     let name = value.name.trim();
     if name.is_empty() || name.len() > 128 || !PROVIDER_PROTOCOLS.contains(&value.protocol.as_str())
     {

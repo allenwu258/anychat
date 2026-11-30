@@ -108,6 +108,17 @@ export async function apiResponse(path: string, epoch: string, init: RequestInit
   return response;
 }
 
+export async function saveDownload(response: Response, filename: string): Promise<void> {
+  const anchor = document.createElement('a');
+  const url = URL.createObjectURL(await response.blob());
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export async function watchRun(
   runId: string,
   epoch: string,

@@ -20,7 +20,8 @@ fn workspace_error(error: WorkspaceError) -> RunError {
     }
 }
 
-const PRESET_COLUMNS: &str = "id, name, system_prompt, default_model_id, params_json, version";
+const PRESET_COLUMNS: &str =
+    "id, name, system_prompt, default_model_id, params_json, version, builtin";
 
 pub(crate) fn builtin_preset_id(workspace_id: Uuid) -> Uuid {
     Uuid::new_v5(&workspace_id, b"anychat:builtin-assistant:general:v1")
@@ -61,15 +62,14 @@ impl Infrastructure {
 
     pub(crate) async fn assistant_presets(&self) -> Result<Vec<AssistantPreset>, RunError> {
         let workspace = self.workspace_info().id;
-        let query = format!("SELECT {PRESET_COLUMNS} FROM assistant_presets WHERE workspace_id = ? ORDER BY (id = ?) DESC, name COLLATE NOCASE, id");
+        let query = format!("SELECT {PRESET_COLUMNS} FROM assistant_presets WHERE workspace_id = ? ORDER BY builtin DESC, name COLLATE NOCASE, id");
         sqlx::query(&query)
             .bind(workspace.to_string())
-            .bind(builtin_preset_id(workspace).to_string())
             .fetch_all(&self.pool)
             .await
             .map_err(run_storage_error)?
             .iter()
-            .map(|row| preset_from_row(row, workspace))
+            .map(preset_from_row)
             .collect()
     }
 
@@ -79,11 +79,10 @@ impl Infrastructure {
         update: PresetUpdate,
     ) -> Result<AssistantPreset, RunError> {
         let workspace = self.workspace_info().id;
-        if id == Some(builtin_preset_id(workspace))
-            || update
-                .system_prompt
-                .as_deref()
-                .is_some_and(|text| !valid_text(text))
+        if update
+            .system_prompt
+            .as_deref()
+            .is_some_and(|text| !valid_text(text))
             || update.params.is_some_and(|params| !params.is_valid())
         {
             return Err(RunError::InvalidRequest);
@@ -92,6 +91,9 @@ impl Infrastructure {
         let mut value = match id {
             Some(id) => {
                 let current = preset(write.connection(), workspace, id).await?;
+                if current.builtin {
+                    return Err(RunError::InvalidRequest);
+                }
                 if update.expected_version != Some(current.version) {
                     return Err(RunError::VersionConflict);
                 }
@@ -149,11 +151,12 @@ impl Infrastructure {
         version: i64,
     ) -> Result<(), RunError> {
         let workspace = self.workspace_info().id;
-        if id == builtin_preset_id(workspace) {
+        let mut write = self.begin_write().await.map_err(run_storage_error)?;
+        let current = preset(write.connection(), workspace, id).await?;
+        if current.builtin {
             return Err(RunError::InvalidRequest);
         }
-        let mut write = self.begin_write().await.map_err(run_storage_error)?;
-        if preset(write.connection(), workspace, id).await?.version != version {
+        if current.version != version {
             return Err(RunError::VersionConflict);
         }
         sqlx::query("UPDATE conversations SET preset_id = NULL, version = version + 1, updated_at = ? WHERE workspace_id = ? AND preset_id = ?")
@@ -372,15 +375,15 @@ async fn preset(
         .await
         .map_err(run_storage_error)?
         .ok_or(RunError::NotFound)?;
-    preset_from_row(&row, workspace)
+    preset_from_row(&row)
 }
 
-fn preset_from_row(row: &SqliteRow, workspace: Uuid) -> Result<AssistantPreset, RunError> {
+fn preset_from_row(row: &SqliteRow) -> Result<AssistantPreset, RunError> {
     let id = Uuid::parse_str(row.try_get("id").map_err(run_storage_error)?)
         .map_err(run_storage_error)?;
     Ok(AssistantPreset {
         id,
-        builtin: id == builtin_preset_id(workspace),
+        builtin: row.try_get("builtin").map_err(run_storage_error)?,
         name: row.try_get("name").map_err(run_storage_error)?,
         system_prompt: row.try_get("system_prompt").map_err(run_storage_error)?,
         params: serde_json::from_str(row.try_get("params_json").map_err(run_storage_error)?)

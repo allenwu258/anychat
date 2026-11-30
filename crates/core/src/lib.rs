@@ -5,12 +5,14 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+mod backup;
 mod chat;
 mod context;
 mod providers;
 mod search;
 mod workspace;
 
+pub use backup::*;
 pub use chat::*;
 pub use context::*;
 pub use search::*;

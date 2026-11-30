@@ -120,6 +120,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "futures-core",
+ "futures-util",
  "getrandom 0.3.4",
  "serde",
  "serde_json",

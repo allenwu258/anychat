@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex as StdMutex},
+    sync::{Arc, Mutex as StdMutex, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -16,6 +16,7 @@ use tokio::sync::{broadcast, Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+mod backup;
 mod chat;
 mod history;
 mod provider_transport;
@@ -97,7 +98,8 @@ pub struct Infrastructure {
     database_path: PathBuf,
     pool: Pool<Sqlite>,
     write_gate: Arc<Mutex<()>>,
-    workspace_info: WorkspaceInfo,
+    workspace_info: Arc<RwLock<WorkspaceInfo>>,
+    backups: Arc<backup::BackupState>,
     run_events: Arc<StdMutex<HashMap<Uuid, broadcast::Sender<RunEvent>>>>,
     run_cancellations: Arc<StdMutex<HashMap<Uuid, RunCancellation>>>,
     provider_http: reqwest::Client,
@@ -172,7 +174,8 @@ impl Infrastructure {
             database_path,
             pool,
             write_gate: Arc::new(Mutex::new(())),
-            workspace_info,
+            workspace_info: Arc::new(RwLock::new(workspace_info)),
+            backups: Arc::new(backup::BackupState::default()),
             run_events: Arc::new(StdMutex::new(HashMap::new())),
             run_cancellations: Arc::new(StdMutex::new(HashMap::new())),
             provider_http,
@@ -193,8 +196,11 @@ impl Infrastructure {
         &self.database_path
     }
 
-    pub fn workspace_info(&self) -> &WorkspaceInfo {
-        &self.workspace_info
+    pub fn workspace_info(&self) -> WorkspaceInfo {
+        self.workspace_info
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     #[cfg(test)]
@@ -367,8 +373,15 @@ async fn initialize_workspace(pool: &Pool<Sqlite>) -> Result<WorkspaceInfo, Infr
     .fetch_optional(&mut *transaction)
     .await?;
     let info = if let Some((id, epoch, data_version)) = existing {
+        let id = Uuid::parse_str(&id)?;
+        sqlx::query("UPDATE assistant_presets SET builtin = 1 WHERE id = ? AND workspace_id = ? AND NOT EXISTS (SELECT 1 FROM assistant_presets WHERE workspace_id = ? AND builtin = 1)")
+            .bind(chat::builtin_preset_id(id).to_string())
+            .bind(id.to_string())
+            .bind(id.to_string())
+            .execute(&mut *transaction)
+            .await?;
         WorkspaceInfo {
-            id: Uuid::parse_str(&id)?,
+            id,
             epoch: Uuid::parse_str(&epoch)?,
             data_version,
         }
@@ -391,7 +404,7 @@ async fn initialize_workspace(pool: &Pool<Sqlite>) -> Result<WorkspaceInfo, Infr
             .await?;
         let preset_id = chat::builtin_preset_id(id);
         sqlx::query(
-            "INSERT INTO assistant_presets (id, workspace_id, name, system_prompt, params_json, version, created_at, updated_at) VALUES (?, ?, ?, '', '{}', 1, ?, ?)",
+            "INSERT INTO assistant_presets (id, workspace_id, name, system_prompt, params_json, version, created_at, updated_at, builtin) VALUES (?, ?, ?, '', '{}', 1, ?, ?, 1)",
         )
         .bind(preset_id.to_string())
         .bind(id.to_string())
@@ -447,7 +460,7 @@ mod tests {
         );
         assert!(infrastructure.database_path().is_file());
         let snapshot = infrastructure.snapshot().await.unwrap();
-        assert_eq!(snapshot.info, *infrastructure.workspace_info());
+        assert_eq!(snapshot.info, infrastructure.workspace_info());
         assert_eq!(snapshot.info.data_version, 1);
         assert!(!snapshot.settings.remote_enabled);
         assert_eq!(snapshot.settings.theme, "system");
@@ -458,7 +471,7 @@ mod tests {
         .fetch_one(infrastructure.pool())
         .await
         .unwrap();
-        assert_eq!(migration_version, 2);
+        assert_eq!(migration_version, 3);
 
         let preset_count = sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM assistant_presets WHERE workspace_id = ? AND name = ?",

@@ -26,9 +26,7 @@ unicode-normalization = "0.1"
 unicode-casefold = "0.2"
 base64 = "0.22"
 hmac = "0.12"
+tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
-
-[dev-dependencies]
-tempfile = "3"

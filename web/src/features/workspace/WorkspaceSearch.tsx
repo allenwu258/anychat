@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useRef, useState } from 'react';
-import { api, apiResponse, ApiError } from '../runs/api';
+import { api, apiResponse, ApiError, saveDownload } from '../runs/api';
 import type { Page, WorkspaceScope } from './WorkspaceNavigation';
 
 export type SearchHit = {
@@ -131,12 +131,5 @@ export function WorkspaceSearch({ epoch, scope, folderId, initialArchived, onOpe
 export async function downloadMarkdown(conversationId: string, epoch: string) {
   const response = await apiResponse('/api/v1/conversations/' + conversationId + '/export', epoch);
   const encoded = response.headers.get('Content-Disposition')?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
-  const anchor = document.createElement('a');
-  const url = URL.createObjectURL(await response.blob());
-  anchor.href = url;
-  anchor.download = encoded ? decodeURIComponent(encoded) : 'conversation-' + conversationId + '.md';
-  document.body.append(anchor);
-  anchor.click();
-  anchor.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  await saveDownload(response, encoded ? decodeURIComponent(encoded) : 'conversation-' + conversationId + '.md');
 }

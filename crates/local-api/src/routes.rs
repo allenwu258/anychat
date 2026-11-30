@@ -10,12 +10,12 @@ use anychat_core::{
     AssistantPreset, ChatPreferences, ChatPreferencesUpdate, ConversationRoute,
     ConversationRouteUpdate, Draft, DraftUpdate, PresetUpdate,
 };
+use anychat_core::{BackupService, SearchHit, SearchQuery, SearchService};
 use anychat_core::{
     ConversationCreate, ConversationListQuery, ConversationSummary, Folder, FolderDeletePreview,
     FolderDeleteRequest, FolderDetails, FolderListQuery, FolderUpdate, FolderWrite, Page,
     PageQuery, TurnListQuery, TurnPage, WorkspaceError, WorkspaceService,
 };
-use anychat_core::{SearchHit, SearchQuery, SearchService};
 use async_stream::stream;
 use axum::{
     extract::{Extension, Path, Query, Request, State},
@@ -56,6 +56,7 @@ pub struct ApiContext {
     pub providers: Option<std::sync::Arc<dyn ProviderService>>,
     workspace: Option<Arc<dyn WorkspaceService>>,
     search: Option<Arc<dyn SearchService>>,
+    backup: Option<Arc<dyn BackupService>>,
     stream_limit: Arc<Semaphore>,
     allowed_origins: HashSet<String>,
     allowed_hosts: HashSet<String>,
@@ -83,6 +84,7 @@ impl ApiContext {
             providers: None,
             workspace: None,
             search: None,
+            backup: None,
             stream_limit: Arc::new(Semaphore::new(if entry == ApiEntry::Desktop {
                 4
             } else {
@@ -106,6 +108,11 @@ impl ApiContext {
 
     pub fn with_search_service(mut self, search: Arc<dyn SearchService>) -> Self {
         self.search = Some(search);
+        self
+    }
+
+    pub fn with_backup_service(mut self, backup: Arc<dyn BackupService>) -> Self {
+        self.backup = Some(backup);
         self
     }
 
@@ -393,6 +400,9 @@ impl IntoResponse for ApiError {
     }
 }
 
+#[path = "backup.rs"]
+mod backup;
+
 pub fn routes(context: ApiContext) -> Router {
     Router::new()
         .route("/api/v1/health", get(health))
@@ -447,6 +457,9 @@ pub fn routes(context: ApiContext) -> Router {
         .route("/api/v1/models/{model_id}/test", post(test_model))
         .route("/api/v1/workspace/events", get(workspace_events))
         .route("/api/v1/search", get(search_workspace))
+        .route("/api/v1/backup", get(backup::export))
+        .route("/api/v1/restore/preview", post(backup::preview))
+        .route("/api/v1/restore/commit", post(backup::commit))
         .route(
             "/api/v1/conversations/{conversation_id}/export",
             get(export_conversation),
@@ -1594,6 +1607,8 @@ async fn validate_request(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
     );
+    let restore_commit = path == "/api/v1/restore/commit" && request.method() == Method::POST;
+    let restore_preview = path == "/api/v1/restore/preview" && request.method() == Method::POST;
     let origin = request_origin(request.headers());
     let origin_was_sent = request.headers().contains_key(header::ORIGIN);
 
@@ -1656,13 +1671,32 @@ async fn validate_request(
         );
     }
 
+    // Hold admission until the handler returns its response. Streaming bodies use session cancellation.
+    let _admission = if restore_commit {
+        None
+    } else if unsafe_method {
+        match context.auth.mutations.try_read() {
+            Ok(guard) if !restore_preview => Some(guard),
+            Ok(_) => None,
+            Err(_) => return secure_response(backup::restoring().into_response(), &context, true),
+        }
+    } else {
+        Some(context.auth.mutations.read().await)
+    };
+    if claims.cancellation.is_cancelled() {
+        return secure_response(
+            ApiError::from_auth(AuthError::SessionExpired).into_response(),
+            &context,
+            true,
+        );
+    }
     if unsafe_method {
         let epoch = request
             .headers()
             .get("x-workspace-epoch")
             .and_then(|value| value.to_str().ok())
             .and_then(|value| Uuid::parse_str(value).ok());
-        if epoch != Some(context.auth.epoch()) {
+        if epoch != Some(claims.epoch) || context.auth.epoch() != claims.epoch {
             let mut error = ApiError::new(
                 StatusCode::CONFLICT,
                 "WORKSPACE_CHANGED",
@@ -1673,8 +1707,16 @@ async fn validate_request(
         }
     }
 
-    request.extensions_mut().insert(claims);
-    secure_response(next.run(request).await, &context, true)
+    request.extensions_mut().insert(claims.clone());
+    let response = next.run(request).await;
+    if !unsafe_method && claims.cancellation.is_cancelled() {
+        return secure_response(
+            ApiError::from_auth(AuthError::SessionExpired).into_response(),
+            &context,
+            true,
+        );
+    }
+    secure_response(response, &context, true)
 }
 
 fn secure_response(mut response: Response, context: &ApiContext, is_api: bool) -> Response {

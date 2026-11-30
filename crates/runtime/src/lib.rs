@@ -180,6 +180,7 @@ impl Runtime {
         .with_run_service(Arc::new(infrastructure.clone()))
         .with_workspace_service(Arc::new(infrastructure.clone()))
         .with_search_service(Arc::new(infrastructure.clone()))
+        .with_backup_service(Arc::new(infrastructure.clone()))
         .with_provider_service(Arc::new(infrastructure.clone()));
         let router = app_router(api_context.clone());
         let shutdown = CancellationToken::new();
@@ -273,6 +274,7 @@ impl Runtime {
         .with_run_service(Arc::new(infrastructure.clone()))
         .with_workspace_service(Arc::new(infrastructure.clone()))
         .with_search_service(Arc::new(infrastructure.clone()))
+        .with_backup_service(Arc::new(infrastructure.clone()))
         .with_provider_service(Arc::new(infrastructure.clone()))
         .with_stream_limit(stream_limit.clone());
         let frontend_context = ApiContext::new(
@@ -284,6 +286,7 @@ impl Runtime {
         .with_run_service(Arc::new(infrastructure.clone()))
         .with_workspace_service(Arc::new(infrastructure.clone()))
         .with_search_service(Arc::new(infrastructure.clone()))
+        .with_backup_service(Arc::new(infrastructure.clone()))
         .with_provider_service(Arc::new(infrastructure.clone()))
         .with_stream_limit(stream_limit)
         .with_secure_transport(secure_transport);
@@ -328,7 +331,7 @@ impl Runtime {
         self.0.infrastructure.workspace_root()
     }
 
-    pub fn workspace_info(&self) -> &WorkspaceInfo {
+    pub fn workspace_info(&self) -> WorkspaceInfo {
         self.0.infrastructure.workspace_info()
     }
 
@@ -603,7 +606,7 @@ mod tests {
             Runtime::start_desktop(RuntimePlan::desktop(temporary.path().join("workspace")))
                 .await
                 .unwrap();
-        assert_eq!(reopened.workspace_info(), &workspace_info);
+        assert_eq!(reopened.workspace_info(), workspace_info);
         reopened.shutdown().await;
     }
 
@@ -1343,6 +1346,149 @@ mod tests {
 
     async fn http_status(origin: &str) -> String {
         raw_http(origin, "GET", "/api/v1/health", &[], "").await
+    }
+
+    #[tokio::test]
+    async fn restore_http_rotates_sessions_and_closes_the_old_workspace_stream() {
+        use serde_json::{json, Value};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = Runtime::start_desktop(RuntimePlan::desktop(directory.path().to_path_buf()))
+            .await
+            .unwrap();
+        let origin = runtime.desktop_origin().unwrap();
+        let bootstrap = |ticket: IssuedTicket| async move {
+            raw_http(
+                origin,
+                "POST",
+                "/api/v1/bootstrap",
+                &[("Origin", origin), ("Content-Type", "application/json")],
+                &json!({ "ticket": ticket.token }).to_string(),
+            )
+            .await
+        };
+        let parse = |response: &str| -> Value {
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+        };
+        let session =
+            parse(&bootstrap(runtime.issue_ticket(ApiEntry::Desktop, origin).unwrap()).await);
+        let other =
+            parse(&bootstrap(runtime.issue_ticket(ApiEntry::Desktop, origin).unwrap()).await);
+        let pending_ticket = runtime.issue_ticket(ApiEntry::Desktop, origin).unwrap();
+        let epoch = session["epoch"].as_str().unwrap();
+        let token = format!("Bearer {}", session["sessionToken"].as_str().unwrap());
+        let other_token = format!("Bearer {}", other["sessionToken"].as_str().unwrap());
+        let headers = [
+            ("Origin", origin),
+            ("Content-Type", "application/json"),
+            ("Authorization", token.as_str()),
+            ("X-Workspace-Epoch", epoch),
+        ];
+        let other_headers = [
+            ("Origin", origin),
+            ("Content-Type", "application/json"),
+            ("Authorization", other_token.as_str()),
+            ("X-Workspace-Epoch", epoch),
+        ];
+        let backup = raw_http(origin, "GET", "/api/v1/backup", &headers, "").await;
+        assert!(backup.contains("attachment; filename=\"anychat-workspace-v1.json\""));
+        let preview = parse(
+            &raw_http(
+                origin,
+                "POST",
+                "/api/v1/restore/preview",
+                &headers,
+                &parse(&backup).to_string(),
+            )
+            .await,
+        );
+        let command = json!({ "restoreId": preview["restoreId"], "expectedWorkspaceDataVersion": preview["workspaceDataVersion"] }).to_string();
+        let foreign = raw_http(
+            origin,
+            "POST",
+            "/api/v1/restore/commit",
+            &other_headers,
+            &command,
+        )
+        .await;
+        assert!(foreign.starts_with("HTTP/1.1 409") && foreign.contains("RESTORE_PREVIEW_CHANGED"));
+
+        let authority = origin.strip_prefix("http://").unwrap();
+        let mut stream = tokio::net::TcpStream::connect(authority).await.unwrap();
+        stream.write_all(format!("GET /api/v1/workspace/events HTTP/1.1\r\nHost: {authority}\r\nAuthorization: {token}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut initial = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut buffer = [0_u8; 512];
+            while !String::from_utf8_lossy(&initial).contains("event: ready") {
+                let received = stream.read(&mut buffer).await.unwrap();
+                assert!(received > 0);
+                initial.extend_from_slice(&buffer[..received]);
+            }
+        })
+        .await
+        .unwrap();
+        let mut in_flight = tokio::net::TcpStream::connect(authority).await.unwrap();
+        in_flight.write_all(format!("POST /api/v1/conversations HTTP/1.1\r\nHost: {authority}\r\nOrigin: {origin}\r\nAuthorization: {token}\r\nX-Workspace-Epoch: {epoch}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut continued = [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
+        tokio::time::timeout(Duration::from_secs(3), in_flight.read_exact(&mut continued))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&continued, b"HTTP/1.1 100 Continue\r\n\r\n");
+        let restore = raw_http(origin, "POST", "/api/v1/restore/commit", &headers, &command);
+        let check_admission = async {
+            loop {
+                let response =
+                    raw_http(origin, "POST", "/api/v1/not-mounted", &headers, "{}").await;
+                if response.contains("WORKSPACE_RESTORING") {
+                    assert!(response.starts_with("HTTP/1.1 503"));
+                    break;
+                }
+                assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            in_flight.write_all(b"{!").await.unwrap();
+            let mut rejected = Vec::new();
+            in_flight.read_to_end(&mut rejected).await.unwrap();
+            assert!(rejected.starts_with(b"HTTP/1.1 400"));
+        };
+        let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(restore, check_admission)
+        })
+        .await
+        .unwrap();
+        let result = parse(&response);
+        assert_ne!(result["epoch"], epoch);
+        assert_eq!(
+            result["dataVersion"],
+            preview["workspaceDataVersion"].as_u64().unwrap() + 1
+        );
+        tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut Vec::new()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            raw_http(origin, "POST", "/api/v1/conversations", &headers, "{}")
+                .await
+                .starts_with("HTTP/1.1 401")
+        );
+        assert!(bootstrap(pending_ticket).await.starts_with("HTTP/1.1 401"));
+        let renewed =
+            parse(&bootstrap(runtime.issue_ticket(ApiEntry::Desktop, origin).unwrap()).await);
+        assert_eq!(renewed["epoch"], result["epoch"]);
+        assert_eq!(renewed["workspaceId"], session["workspaceId"]);
+        let renewed_token = format!("Bearer {}", renewed["sessionToken"].as_str().unwrap());
+        let stale = [
+            ("Origin", origin),
+            ("Content-Type", "application/json"),
+            ("Authorization", renewed_token.as_str()),
+            ("X-Workspace-Epoch", epoch),
+        ];
+        let rejection = raw_http(origin, "POST", "/api/v1/conversations", &stale, "{}").await;
+        assert!(rejection.starts_with("HTTP/1.1 409") && rejection.contains("WORKSPACE_CHANGED"));
+        runtime.shutdown().await;
     }
 
     async fn raw_http(

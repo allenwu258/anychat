@@ -55,43 +55,50 @@ impl Infrastructure {
         if ready {
             return write.commit().await;
         }
-        sqlx::query("DELETE FROM search_documents")
-            .execute(&mut *connection)
-            .await?;
-        let sources = [
+        rebuild_search_projection(connection).await?;
+        write.commit().await
+    }
+}
+
+pub(crate) async fn rebuild_search_projection(
+    connection: &mut SqliteConnection,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM search_documents")
+        .execute(&mut *connection)
+        .await?;
+    let sources = [
             "SELECT id AS source, id, NULL, NULL, title, last_activity_at FROM conversations",
             "SELECT id AS source, conversation_id, id, NULL, user_text, created_at FROM turns",
             "SELECT id AS source, conversation_id, turn_id, id, body, COALESCE(finished_at,updated_at) FROM runs WHERE body IS NOT NULL AND body <> ''",
         ];
-        for (kind, source) in ["title", "user", "assistant"].into_iter().zip(sources) {
-            let mut cursor = String::new();
-            loop {
-                let statement =
-                    format!("SELECT * FROM ({source}) WHERE source > ? ORDER BY source LIMIT 8");
-                let rows: Vec<ProjectionSource> = sqlx::query_as(&statement)
-                    .bind(&cursor)
-                    .fetch_all(&mut *connection)
-                    .await?;
-                let done = rows.len() < 8;
-                for (id, conversation, turn, run, body, activity) in rows {
-                    sqlx::query("INSERT INTO search_documents (conversation_id, turn_id, run_id, kind, normalized_text, activity_at) VALUES (?, ?, ?, ?, ?, ?)")
+    for (kind, source) in ["title", "user", "assistant"].into_iter().zip(sources) {
+        let mut cursor = String::new();
+        loop {
+            let statement =
+                format!("SELECT * FROM ({source}) WHERE source > ? ORDER BY source LIMIT 8");
+            let rows: Vec<ProjectionSource> = sqlx::query_as(&statement)
+                .bind(&cursor)
+                .fetch_all(&mut *connection)
+                .await?;
+            let done = rows.len() < 8;
+            for (id, conversation, turn, run, body, activity) in rows {
+                sqlx::query("INSERT INTO search_documents (conversation_id, turn_id, run_id, kind, normalized_text, activity_at) VALUES (?, ?, ?, ?, ?, ?)")
                         .bind(conversation).bind(turn).bind(run).bind(kind).bind(normalize_search(&body)).bind(activity)
                         .execute(&mut *connection).await?;
-                    cursor = id;
-                }
-                if done {
-                    break;
-                }
+                cursor = id;
+            }
+            if done {
+                break;
             }
         }
-        sqlx::query("INSERT INTO search_fts(search_fts) VALUES ('rebuild')")
-            .execute(&mut *connection)
-            .await?;
-        sqlx::query("INSERT INTO search_projection(version) VALUES (1)")
-            .execute(connection)
-            .await?;
-        write.commit().await
     }
+    sqlx::query("INSERT INTO search_fts(search_fts) VALUES ('rebuild')")
+        .execute(&mut *connection)
+        .await?;
+    sqlx::query("INSERT OR IGNORE INTO search_projection(version) VALUES (1)")
+        .execute(connection)
+        .await?;
+    Ok(())
 }
 
 type ProjectionSource = (String, String, Option<String>, Option<String>, String, i64);
