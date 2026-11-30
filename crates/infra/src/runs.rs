@@ -20,7 +20,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::provider_transport::{ChatInput, ProviderCall};
+use crate::provider_transport::{ChatInput, ProviderCall, ReasoningOptions};
 use crate::providers::{
     invoke_provider_for_run, prepare_provider_request, prepare_run_call, revalidate_run_call,
 };
@@ -328,6 +328,11 @@ impl RunService for Infrastructure {
             )
         }) {
             params.temperature = None;
+        }
+        if let Some(call) = &prepared_call {
+            let settings = ReasoningOptions::parse(&call.protocol, &call.compat_options)
+                .ok_or(RunError::ProviderChanged)?;
+            params.max_output_tokens = settings.output_limit(params.max_output_tokens, limits)?;
         }
         let (mut plan, items) = plan_context(system_prompt, &input, &history, limits, params)?;
         if protocol == Some("anthropic_messages") && plan.params.max_output_tokens.is_none() {
@@ -698,15 +703,8 @@ impl Infrastructure {
             }
         };
         if let Some((call, request)) = provider_call.zip(request) {
-            match invoke_provider_for_run(
-                self,
-                &call.protocol,
-                request,
-                &control.token,
-                revision,
-                run_id,
-            )
-            .await
+            match invoke_provider_for_run(self, &call, request, &control.token, revision, run_id)
+                .await
             {
                 Ok(completion) => {
                     let _ = self
@@ -860,6 +858,7 @@ impl Infrastructure {
         {
             active.revision = revision + 1;
             active.saved_revision = active.revision;
+            active.response_observed = true;
         }
         self.publish_run_event(RunEvent {
             epoch: self.workspace_info().epoch,
@@ -995,7 +994,7 @@ impl Infrastructure {
         Ok(Some(next_revision))
     }
 
-    fn append_reasoning_chunk(
+    pub(crate) fn append_reasoning_chunk(
         &self,
         run_id: Uuid,
         expected_revision: i64,
@@ -1036,6 +1035,67 @@ impl Infrastructure {
             },
         });
         Ok(revision)
+    }
+
+    pub(crate) async fn end_reasoning(&self, run_id: Uuid, revision: i64) -> Result<i64, RunError> {
+        let now = unix_time_millis().map_err(run_storage_error)?;
+        let (mut reasoning, saved_revision, first_fragment_at, dispatch_state) = {
+            let outputs = self.run_output.lock().expect("active output registry");
+            let active = outputs
+                .get(&run_id)
+                .filter(|active| active.revision == revision)
+                .ok_or(RunError::NotFound)?;
+            let Some(reasoning) = active
+                .reasoning
+                .as_ref()
+                .filter(|_| !active.reasoning_saved)
+            else {
+                return Ok(revision);
+            };
+            (
+                reasoning.clone(),
+                active.saved_revision,
+                active.first_fragment_at,
+                if active.response_observed {
+                    "response_observed"
+                } else {
+                    "attempted"
+                },
+            )
+        };
+        reasoning.ended_at = Some(now.max(reasoning.started_at));
+        self.persist_reasoning(
+            run_id,
+            saved_revision,
+            revision,
+            first_fragment_at,
+            &reasoning,
+        )
+        .await?;
+        let output = {
+            let mut outputs = self.run_output.lock().expect("active output registry");
+            let active = outputs
+                .get_mut(&run_id)
+                .filter(|active| active.revision == revision)
+                .ok_or(RunError::NotFound)?;
+            active.reasoning = Some(reasoning);
+            active.reasoning_saved = true;
+            active.saved_revision = revision;
+            active.revision += 1;
+            active.metadata(false)
+        };
+        self.publish_run_event(RunEvent {
+            epoch: self.workspace_info().epoch,
+            run_id,
+            base_revision: revision,
+            revision: revision + 1,
+            kind: RunEventKind::State {
+                state: "running".into(),
+                dispatch_state: dispatch_state.into(),
+                output,
+            },
+        });
+        Ok(revision + 1)
     }
 
     async fn persist_reasoning(

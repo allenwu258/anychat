@@ -78,14 +78,29 @@ const initialDraft = {
   authKind: 'bearer',
   maxTokensField: 'max_completion_tokens',
   reasoningEffort: '',
+  reasoningMode: '',
+  reasoningBudget: '1024',
   secret: '',
+};
+
+const reasoningModes: Record<string, { value: string; label: string }[]> = {
+  openai_chat_completions: [{ value: 'leading_think_tag', label: '解析开头的 <think> 标签' }],
+  openai_responses: [{ value: 'summary', label: '请求思考摘要' }],
+  anthropic_messages: [{ value: 'adaptive', label: '自适应思考' }, { value: 'budget', label: '指定思考预算' }],
+  gemini_generate_content: [{ value: 'include_thoughts', label: '请求思考摘要' }],
+  ollama_chat: [{ value: 'think', label: '开启思考' }],
 };
 
 const reasoningEfforts = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
 
 function compatibilityOptions(draft: typeof initialDraft, saved: Record<string, unknown> = {}) {
-  if (draft.protocol !== 'openai_chat_completions') return {};
+  const mode = draft.reasoningMode;
+  const reasoning = mode === 'leading_think_tag' ? { decode: mode }
+    : mode ? { request: mode, ...(mode === 'budget' ? { budgetTokens: Number(draft.reasoningBudget) } : {}) }
+      : undefined;
+  if (draft.protocol !== 'openai_chat_completions') return reasoning ? { reasoning } : {};
   return {
+    ...(reasoning ? { reasoning } : {}),
     ...(saved.includeUsage !== undefined ? { includeUsage: saved.includeUsage } : {}),
     ...(draft.maxTokensField !== initialDraft.maxTokensField || 'maxTokensField' in saved ? { maxTokensField: draft.maxTokensField } : {}),
     ...(draft.reasoningEffort ? { reasoningEffort: draft.reasoningEffort } : {}),
@@ -129,6 +144,18 @@ export default function ProviderSettingsPage({ epoch, onClose, onDefaultModelCha
         <option value="">上游默认</option>
         {reasoningEfforts.map((effort) => <option key={effort} value={effort}>{effort}</option>)}
       </select>
+    </label>}
+    {reasoningModes[draft.protocol] && <label>思考模式
+      <select value={draft.reasoningMode} onChange={(event) => setDraft((current) => ({
+        ...current, reasoningMode: event.target.value,
+      }))}>
+        <option value="">上游默认</option>
+        {reasoningModes[draft.protocol].map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+      </select>
+    </label>}
+    {draft.reasoningMode === 'budget' && <label>思考预算（token）
+      <input type="number" required min={1024} max={65535} step={1} value={draft.reasoningBudget}
+        onChange={(event) => setDraft((current) => ({ ...current, reasoningBudget: event.target.value }))} />
     </label>}
   </>;
   const connectionField = (
@@ -179,6 +206,8 @@ export default function ProviderSettingsPage({ epoch, onClose, onDefaultModelCha
       secret: '',
       maxTokensField: initialDraft.maxTokensField,
       reasoningEffort: initialDraft.reasoningEffort,
+      reasoningMode: initialDraft.reasoningMode,
+      reasoningBudget: initialDraft.reasoningBudget,
     }));
     setSelectedPresetId('');
   }
@@ -204,6 +233,8 @@ export default function ProviderSettingsPage({ epoch, onClose, onDefaultModelCha
       ...initialDraft,
       name: preset.name,
       protocol: preset.protocol,
+      reasoningMode: initialDraft.reasoningMode,
+      reasoningBudget: initialDraft.reasoningBudget,
       baseUrl: preset.baseUrl,
       connectionKind: preset.connectionKind,
       authKind: preset.authKind,
@@ -259,6 +290,9 @@ export default function ProviderSettingsPage({ epoch, onClose, onDefaultModelCha
 
   function beginEditProvider() {
     if (!selectedProvider) return;
+    const reasoning = selectedProvider.compatOptions.reasoning as {
+      decode?: string; request?: string; budgetTokens?: number;
+    } | undefined;
     setDraft({
       name: selectedProvider.name,
       protocol: selectedProvider.protocol,
@@ -267,6 +301,8 @@ export default function ProviderSettingsPage({ epoch, onClose, onDefaultModelCha
       authKind: selectedProvider.authKind,
       secret: '',
       maxTokensField: selectedProvider.compatOptions.maxTokensField === 'max_tokens' ? 'max_tokens' : initialDraft.maxTokensField,
+      reasoningMode: reasoning?.decode ?? reasoning?.request ?? initialDraft.reasoningMode,
+      reasoningBudget: String(reasoning?.budgetTokens ?? initialDraft.reasoningBudget),
       reasoningEffort: typeof selectedProvider.compatOptions.reasoningEffort === 'string' ? selectedProvider.compatOptions.reasoningEffort : initialDraft.reasoningEffort,
     });
     setEditingProvider(true);

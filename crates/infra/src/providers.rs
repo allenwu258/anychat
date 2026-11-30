@@ -14,7 +14,8 @@ use crate::{unix_time_millis, Infrastructure};
 
 use super::provider_transport::{
     list_models as list_upstream_models, normalize_base_url, prepare_chat, send_chat,
-    send_prepared_chat, ChatInput, ProviderCall, StreamDecoder, TransportError,
+    send_prepared_chat, ChatInput, OutputFragment, ProviderCall, ReasoningOptions, StreamDecoder,
+    TransportError,
 };
 
 const PROVIDER_PROTOCOLS: [&str; 5] = [
@@ -731,11 +732,18 @@ impl ProviderService for Infrastructure {
         let credential = self.credential_for_call(&call)?;
         let cancellation = CancellationToken::new();
         let result = async {
-            let max_output_tokens = if call.compat_options.get("reasoningEffort").is_some() {
-                anychat_core::DEFAULT_OUTPUT_TOKENS
-            } else {
-                PROBE_OUTPUT_TOKENS
-            };
+            let options = ReasoningOptions::parse(&call.protocol, &call.compat_options)
+                .ok_or(TransportError::InvalidTarget)?;
+            let default_limit =
+                if options.requested() || call.compat_options.get("reasoningEffort").is_some() {
+                    anychat_core::DEFAULT_OUTPUT_TOKENS
+                } else {
+                    PROBE_OUTPUT_TOKENS
+                };
+            let max_output_tokens = options
+                .output_limit(None, call.token_limits)
+                .map_err(|_| TransportError::InvalidTarget)?
+                .unwrap_or(default_limit);
             let response = send_chat(
                 &self.provider_http,
                 &call,
@@ -751,7 +759,7 @@ impl ProviderService for Infrastructure {
             )
             .await?;
             let mut stream = response.bytes_stream();
-            let mut decoder = StreamDecoder::new(&call.protocol);
+            let mut decoder = StreamDecoder::new(&call.protocol, options);
             while let Some(chunk) = tokio::select! {
                 _ = cancellation.cancelled() => return Err(TransportError::Cancelled),
                 chunk = stream.next() => chunk,
@@ -763,12 +771,12 @@ impl ProviderService for Infrastructure {
                         TransportError::Network
                     }
                 })?;
-                decoder.push(&chunk)?;
+                decoder.push(&chunk);
                 if let Some(error) = decoder.take_frame_error() {
                     return Err(error);
                 }
             }
-            decoder.finish()?;
+            decoder.finish().1?;
             Ok::<(), TransportError>(())
         }
         .await;
@@ -1004,7 +1012,7 @@ impl Infrastructure {
         model_id: Option<Uuid>,
     ) -> Result<ProviderCall, ProviderError> {
         let requested_model_id = model_id.map(|id| id.to_string());
-        let row = sqlx::query("SELECT p.id, m.id, m.upstream_id, p.name, COALESCE(m.alias, m.display_name), p.protocol, p.base_url, p.connection_kind, p.auth_kind, p.credential_slot_id, p.execution_revision, m.route_revision, p.remote_consent_fingerprint, p.compat_options_json, p.enabled, m.enabled, m.routing_state, m.chat_mode FROM providers p LEFT JOIN models m ON m.provider_id = p.id AND m.archived_at IS NULL AND (? IS NULL OR m.id = ?) WHERE p.id = ? AND p.workspace_id = ? AND p.archived_at IS NULL ORDER BY m.enabled DESC LIMIT 1")
+        let row = sqlx::query("SELECT p.id, m.id, m.upstream_id, p.name, COALESCE(m.alias, m.display_name), p.protocol, p.base_url, p.connection_kind, p.auth_kind, p.credential_slot_id, p.execution_revision, m.route_revision, p.remote_consent_fingerprint, p.compat_options_json, p.enabled, m.enabled, m.routing_state, m.chat_mode, m.capabilities_json FROM providers p LEFT JOIN models m ON m.provider_id = p.id AND m.archived_at IS NULL AND (? IS NULL OR m.id = ?) WHERE p.id = ? AND p.workspace_id = ? AND p.archived_at IS NULL ORDER BY m.enabled DESC LIMIT 1")
             .bind(&requested_model_id)
             .bind(&requested_model_id)
             .bind(provider_id.to_string())
@@ -1072,7 +1080,12 @@ impl Infrastructure {
                 .map_err(provider_storage)?
                 .unwrap_or_default(),
             remote_confirmed,
-            token_limits: ModelTokenLimits::default(),
+            token_limits: row
+                .try_get::<Option<&str>, _>("capabilities_json")
+                .map_err(provider_storage)?
+                .map(model_token_limits)
+                .transpose()?
+                .unwrap_or_default(),
             compat_options: serde_json::from_str(
                 &row.try_get::<String, _>(13).map_err(provider_storage)?,
             )
@@ -1235,7 +1248,7 @@ pub(crate) fn validate_provider_write(
             options.keys().all(|key| {
                 matches!(
                     key.as_str(),
-                    "includeUsage" | "maxTokensField" | "reasoningEffort"
+                    "includeUsage" | "maxTokensField" | "reasoningEffort" | "reasoning"
                 )
             }) && options.get("includeUsage").is_none_or(Value::is_boolean)
                 && options.get("maxTokensField").is_none_or(|value| {
@@ -1251,9 +1264,11 @@ pub(crate) fn validate_provider_write(
         _ => value
             .compat_options
             .as_object()
-            .is_some_and(|options| options.is_empty()),
+            .is_some_and(|options| options.keys().all(|key| key == "reasoning")),
     };
-    if !valid_compatibility {
+    if !valid_compatibility
+        || ReasoningOptions::parse(&value.protocol, &value.compat_options).is_none()
+    {
         return Err(ProviderError::InvalidInput);
     }
     if value.protocol == "ollama_chat" && value.connection_kind != "local" {
@@ -1428,20 +1443,6 @@ pub(crate) async fn prepare_run_call(
     if auth_kind != "none" && credential_slot_id.is_none() {
         return Err(ProviderError::CredentialMissing);
     }
-    let capabilities: Value =
-        serde_json::from_str(row.try_get("capabilities_json").map_err(provider_storage)?)
-            .map_err(provider_storage)?;
-    let capacity = |key| {
-        capabilities
-            .get(key)
-            .and_then(|value| {
-                value
-                    .as_u64()
-                    .or_else(|| value.get("value").and_then(Value::as_u64))
-            })
-            .and_then(|value| u32::try_from(value).ok())
-            .filter(|limit| *limit > 0)
-    };
     Ok(Some(ProviderCall {
         provider_id: row.try_get(0).map_err(provider_storage)?,
         model_id: row.try_get(1).map_err(provider_storage)?,
@@ -1456,16 +1457,34 @@ pub(crate) async fn prepare_run_call(
         provider_revision,
         model_route_revision: route_revision,
         remote_confirmed,
-        token_limits: ModelTokenLimits {
-            shared: capacity("contextWindowTokens"),
-            input: capacity("maxInputTokens").or_else(|| capacity("inputTokenLimit")),
-            output: capacity("maxOutputTokens").or_else(|| capacity("outputTokenLimit")),
-        },
+        token_limits: model_token_limits(
+            row.try_get("capabilities_json").map_err(provider_storage)?,
+        )?,
         compat_options: serde_json::from_str(
             &row.try_get::<String, _>(13).map_err(provider_storage)?,
         )
         .unwrap_or_else(|_| json!({})),
     }))
+}
+
+fn model_token_limits(capabilities_json: &str) -> Result<ModelTokenLimits, ProviderError> {
+    let capabilities: Value = serde_json::from_str(capabilities_json).map_err(provider_storage)?;
+    let capacity = |key| {
+        capabilities
+            .get(key)
+            .and_then(|value| {
+                value
+                    .as_u64()
+                    .or_else(|| value.get("value").and_then(Value::as_u64))
+            })
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|limit| *limit > 0)
+    };
+    Ok(ModelTokenLimits {
+        shared: capacity("contextWindowTokens"),
+        input: capacity("maxInputTokens").or_else(|| capacity("inputTokenLimit")),
+        output: capacity("maxOutputTokens").or_else(|| capacity("outputTokenLimit")),
+    })
 }
 
 async fn save_check(
@@ -1661,7 +1680,7 @@ pub(crate) async fn prepare_provider_request(
 
 pub(crate) async fn invoke_provider_for_run(
     infrastructure: &Infrastructure,
-    protocol: &str,
+    call: &ProviderCall,
     request: (reqwest::Client, reqwest::Request),
     cancellation: &CancellationToken,
     current_revision: i64,
@@ -1681,7 +1700,9 @@ pub(crate) async fn invoke_provider_for_run(
         )));
     }
     let mut stream = response.bytes_stream();
-    let mut decoder = StreamDecoder::new(protocol);
+    let options = ReasoningOptions::parse(&call.protocol, &call.compat_options)
+        .ok_or("PROVIDER_TARGET_REJECTED")?;
+    let mut decoder = StreamDecoder::new(&call.protocol, options);
     loop {
         let chunk = tokio::select! {
             biased;
@@ -1694,35 +1715,51 @@ pub(crate) async fn invoke_provider_for_run(
             Err(error) if error.is_timeout() => return Err("UPSTREAM_TIMEOUT"),
             Err(_) => return Err("UPSTREAM_STREAM_FAILED"),
         };
-        let deltas = decoder.push(&chunk).map_err(transport_run_code)?;
-        let text_delta = deltas.concat();
-        if !text_delta.is_empty() {
-            match infrastructure
-                .append_run_chunk(run_id, current_revision, &text_delta)
-                .await
-            {
-                Ok(Some(next_revision)) => current_revision = next_revision,
-                _ => return Err("RUN_STATE_CHANGED"),
-            }
-        }
-        if let Some(error) = decoder.take_frame_error() {
-            return Err(transport_run_code(error));
+        current_revision = publish_output(
+            infrastructure,
+            run_id,
+            current_revision,
+            decoder.push(&chunk),
+        )
+        .await?;
+        if decoder.has_frame_error() {
+            break;
         }
     }
-    let (finish_reason, final_delta) = decoder.finish().map_err(transport_run_code)?;
-    if let Some(text_delta) = final_delta.filter(|text| !text.is_empty()) {
-        match infrastructure
-            .append_run_chunk(run_id, current_revision, &text_delta)
-            .await
-        {
-            Ok(Some(_)) => {}
-            _ => return Err("RUN_STATE_CHANGED"),
-        }
-    }
+    let (fragments, completion) = decoder.finish();
+    publish_output(infrastructure, run_id, current_revision, fragments).await?;
     if cancellation.is_cancelled() {
         return Err("CANCELLED");
     }
-    Ok((finish_reason, decoder.usage()))
+    Ok((completion.map_err(transport_run_code)?, decoder.usage()))
+}
+
+async fn publish_output(
+    infrastructure: &Infrastructure,
+    run_id: Uuid,
+    mut revision: i64,
+    fragments: Vec<OutputFragment>,
+) -> Result<i64, &'static str> {
+    for fragment in fragments {
+        let next = match fragment {
+            OutputFragment::Answer(text) => {
+                infrastructure
+                    .append_run_chunk(run_id, revision, &text)
+                    .await
+            }
+            OutputFragment::Reasoning(kind, text) => infrastructure
+                .append_reasoning_chunk(run_id, revision, kind, &text)
+                .map(Some),
+            OutputFragment::ReasoningEnded => infrastructure
+                .end_reasoning(run_id, revision)
+                .await
+                .map(Some),
+        };
+        revision = next
+            .map_err(|_| "RUN_STATE_CHANGED")?
+            .ok_or("RUN_STATE_CHANGED")?;
+    }
+    Ok(revision)
 }
 
 fn transport_run_code(error: TransportError) -> &'static str {

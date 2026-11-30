@@ -7,13 +7,14 @@ import {
   ConversationTurn,
   isTerminal,
   RunSnapshot,
-  watchRun,
   watchWorkspace,
 } from './features/runs/api';
 import ProviderSettingsPage from './features/providers/ProviderSettings';
 import { ContextDetails, ContextSettings } from './features/runs/ContextDetails';
 import { AssistantPreset, ChatPreferences, ChatSettings } from './features/runs/ChatSettings';
 import { CopyText, MessageMarkdown } from './features/runs/MessageMarkdown';
+import { ReasoningPanel, ReasoningDisclosure } from './features/runs/ReasoningPanel';
+import { useObservedRun } from './features/runs/useObservedRun';
 import { useChatDrafts } from './features/runs/useChatDrafts';
 import { Page, WorkspaceNavigation, WorkspaceScope } from './features/workspace/WorkspaceNavigation';
 import { downloadMarkdown, SearchHit, WorkspaceSearch } from './features/workspace/WorkspaceSearch';
@@ -87,7 +88,7 @@ function App() {
   const olderPageLoaded = useRef(false);
   const [turns, setTurns] = useState<ConversationTurn[]>([]);
   const [observedRunId, setObservedRunId] = useState<string | null>(null);
-  const [runSnapshot, setRunSnapshot] = useState<RunSnapshot | null>(null);
+  const [reasoningDisclosure, setReasoningDisclosure] = useState<Record<string, ReasoningDisclosure>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
@@ -332,7 +333,6 @@ function App() {
     setHistoryCursor(null);
     setAnswerPages({});
     setObservedRunId(null);
-    setRunSnapshot(null);
     setAnswerViews({});
     setDetailsRunId(null);
     setContextSettingsOpen(false);
@@ -457,45 +457,13 @@ function App() {
     finally { setPageLoading(false); }
   }
 
-  useEffect(() => {
-    if (session.status !== 'ready' || !observedRunId) return;
-    const controller = new AbortController();
-    void api<RunSnapshot>(`/api/v1/runs/${observedRunId}`, session.meta.epoch)
-      .then((snapshot) => {
-        if (!controller.signal.aborted) setRunSnapshot((current) =>
-          current?.runId === snapshot.runId && current.revision > snapshot.revision ? current : snapshot);
-      })
-      .catch((loadError) => {
-        if (!controller.signal.aborted) {
-          setError(loadError instanceof Error ? loadError.message : '无法读取任务状态。');
-        }
-      });
-    void watchRun(
-      observedRunId,
-      session.meta.epoch,
-      controller.signal,
-      (snapshot) =>
-        setRunSnapshot((current) =>
-          current && current.runId === snapshot.runId && current.revision > snapshot.revision
-            ? current
-            : snapshot,
-        ),
-      (delta, revision) =>
-        setRunSnapshot((current) =>
-          current && current.runId === observedRunId && revision === current.revision + 1
-            ? { ...current, revision, text: current.text + delta }
-            : current,
-        ),
-      (state, dispatchState, revision) =>
-        setRunSnapshot((current) =>
-          current && current.runId === observedRunId && revision === current.revision + 1
-            ? { ...current, revision, state, dispatchState }
-            : current,
-        ),
-      () => setSession({ status: 'needs-ticket' }),
-    );
-    return () => controller.abort();
-  }, [session, observedRunId]);
+  const expireSession = useCallback(() => setSession({ status: 'needs-ticket' }), []);
+  const { snapshot: runSnapshot, receive: receiveRunSnapshot } = useObservedRun(
+    session.status === 'ready' ? session.meta.epoch : null,
+    observedRunId,
+    expireSession,
+    setError,
+  );
 
   useEffect(() => {
     if (!runSnapshot || !isTerminal(runSnapshot.state)) return;
@@ -675,7 +643,7 @@ function App() {
         method: 'POST',
         body: JSON.stringify({}),
       });
-      setRunSnapshot(stopped);
+      receiveRunSnapshot(stopped);
     } catch (stopError) {
       setError(stopError instanceof Error ? stopError.message : '停止任务失败。');
     }
@@ -882,10 +850,20 @@ function App() {
                         <div className="message-avatar assistant-avatar">✳</div>
                         <div className="message-content">
                           <span className="message-author">{visibleRun.modelName ?? '助手'}</span>
+                          {visibleRun.reasoning && <ReasoningPanel
+                            key={session.meta.epoch + '/' + visibleRun.runId}
+                            epoch={session.meta.epoch}
+                            run={visibleRun}
+                            observing={observed?.runId === visibleRun.runId}
+                            disclosure={reasoningDisclosure[session.meta.epoch + '/' + visibleRun.runId]}
+                            onToggle={(value) => setReasoningDisclosure((current) => ({
+                              ...current, [session.meta.epoch + '/' + visibleRun.runId]: value,
+                            }))}
+                          />}
                           {visibleRun.text && <MessageMarkdown text={visibleRun.text} streaming={!isTerminal(visibleRun.state)} />}
                           {!isTerminal(visibleRun.state) && <span className="typing-indicator"><i /><i /><i /></span>}
                           {visibleRun.state === 'stopped' && <span className="run-note">已停止</span>}
-                          {visibleRun.state === 'interrupted' && <span className="run-note">应用关闭时任务已中断，已保存的正文已恢复</span>}
+                          {visibleRun.state === 'interrupted' && <span className="run-note">应用关闭时任务已中断</span>}
                           {visibleRun.state === 'failed' && <span className="run-note">任务失败</span>}
                           {visibleRun.finishReason === 'length' && <span className="run-note">已达到模型输出上限</span>}
                           {(visibleRun.state === 'failed' || visibleRun.state === 'stopped' || visibleRun.state === 'interrupted') &&

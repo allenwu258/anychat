@@ -1,3 +1,6 @@
+mod reasoning;
+pub(crate) use reasoning::{OutputFragment, ReasoningOptions};
+
 use std::net::{IpAddr, SocketAddr};
 use std::{collections::HashSet, time::Duration};
 
@@ -315,10 +318,12 @@ pub(crate) struct StreamDecoder {
     usage: RunUsage,
     output_bytes: usize,
     stream_bytes: usize,
+    leading_tag: reasoning::LeadingThinkTag,
+    anthropic_blocks: std::collections::HashMap<u64, bool>,
 }
 
 impl StreamDecoder {
-    pub(crate) fn new(protocol: &str) -> Self {
+    pub(crate) fn new(protocol: &str, options: ReasoningOptions) -> Self {
         Self {
             protocol: protocol.to_owned(),
             buffer: Vec::new(),
@@ -329,54 +334,69 @@ impl StreamDecoder {
             usage: RunUsage::default(),
             output_bytes: 0,
             stream_bytes: 0,
+            leading_tag: options.leading_tag(),
+            anthropic_blocks: Default::default(),
         }
     }
 
-    pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<Vec<String>, TransportError> {
-        if let Some(error) = self.frame_error.take() {
-            return Err(error);
-        }
-        self.buffer.extend_from_slice(bytes);
-        self.stream_bytes += bytes.len();
-        if self.stream_bytes > MAX_STREAM_BYTES {
-            return Err(TransportError::ResponseTooLarge);
-        }
-        if self.buffer.len() > MAX_FRAME_BYTES
-            && !contains_frame_boundary(&self.buffer, &self.protocol)
-        {
-            return Err(TransportError::ResponseTooLarge);
-        }
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<OutputFragment> {
         let mut deltas = Vec::new();
-        loop {
-            let boundary = frame_boundary(&self.buffer, &self.protocol);
-            let Some((index, width)) = boundary else {
+        if self.frame_error.is_some() {
+            return deltas;
+        }
+        let remaining = MAX_STREAM_BYTES.saturating_sub(self.stream_bytes);
+        let overflow = bytes.len() > remaining;
+        let bytes = &bytes[..bytes.len().min(remaining)];
+        self.stream_bytes += bytes.len();
+        self.buffer.extend_from_slice(bytes);
+        let mut consumed = 0;
+        while let Some((length, delimiter)) =
+            frame_boundary(&self.buffer[consumed..], &self.protocol)
+        {
+            let frame = self.buffer[consumed..consumed + length].to_vec();
+            consumed += length + delimiter;
+            self.consume_frame(&frame, &mut deltas);
+            if self.frame_error.is_some() {
                 break;
-            };
-            let frame = self.buffer.drain(..index).collect::<Vec<_>>();
-            self.buffer.drain(..width);
-            if frame.len() > MAX_FRAME_BYTES {
-                return Err(TransportError::ResponseTooLarge);
-            }
-            let decoded = match self.decode_frame(&frame) {
-                Ok(decoded) => decoded,
-                Err(error) if !deltas.is_empty() => {
-                    self.frame_error = Some(error);
-                    break;
-                }
-                Err(error) => return Err(error),
-            };
-            if let Some(delta) = decoded {
-                self.has_text |= !delta.trim().is_empty();
-                self.output_bytes += delta.len();
-                if self.output_bytes > MAX_OUTPUT_BYTES {
-                    return Err(TransportError::ResponseTooLarge);
-                }
-                if !delta.is_empty() {
-                    deltas.push(delta);
-                }
             }
         }
-        Ok(deltas)
+        self.buffer.drain(..consumed);
+        if overflow || self.buffer.len() > MAX_FRAME_BYTES {
+            self.frame_error
+                .get_or_insert(TransportError::ResponseTooLarge);
+        }
+        deltas
+    }
+
+    fn consume_frame(&mut self, frame: &[u8], deltas: &mut Vec<OutputFragment>) {
+        if frame.len() > MAX_FRAME_BYTES {
+            self.frame_error = Some(TransportError::ResponseTooLarge);
+            return;
+        }
+        let previous = deltas.len();
+        let error = self.decode_frame(frame, deltas).err();
+        self.check_output_limit(deltas, previous);
+        if let Some(error) = error {
+            self.frame_error.get_or_insert(error);
+        }
+    }
+
+    fn check_output_limit(&mut self, deltas: &mut Vec<OutputFragment>, start: usize) {
+        for (offset, delta) in deltas[start..].iter().enumerate() {
+            if let OutputFragment::Answer(text) = delta {
+                if self.output_bytes + text.len() > MAX_OUTPUT_BYTES {
+                    self.frame_error = Some(TransportError::ResponseTooLarge);
+                    deltas.truncate(start + offset);
+                    return;
+                }
+                self.output_bytes += text.len();
+                self.has_text |= !text.trim().is_empty();
+            }
+        }
+    }
+
+    pub(crate) fn has_frame_error(&self) -> bool {
+        self.frame_error.is_some()
     }
 
     pub(crate) fn take_frame_error(&mut self) -> Option<TransportError> {
@@ -387,39 +407,33 @@ impl StreamDecoder {
         (self.usage != RunUsage::default()).then(|| self.usage.clone())
     }
 
-    pub(crate) fn finish(&mut self) -> Result<(&'static str, Option<String>), TransportError> {
-        if let Some(error) = self.take_frame_error() {
-            return Err(error);
-        }
-        let mut delta = None;
-        if self.protocol == "ollama_chat" && !self.buffer.is_empty() {
+    pub(crate) fn finish(&mut self) -> (Vec<OutputFragment>, Result<&'static str, TransportError>) {
+        let mut deltas = Vec::new();
+        if self.frame_error.is_none() && self.protocol == "ollama_chat" && !self.buffer.is_empty() {
             let frame = std::mem::take(&mut self.buffer);
-            if frame.len() > MAX_FRAME_BYTES {
-                return Err(TransportError::ResponseTooLarge);
-            }
-            delta = self.decode_frame(&frame)?;
-            if let Some(text) = &delta {
-                self.has_text |= !text.trim().is_empty();
-                if self.output_bytes + text.len() > MAX_OUTPUT_BYTES {
-                    return Err(TransportError::ResponseTooLarge);
-                }
-            }
+            self.consume_frame(&frame, &mut deltas);
         }
-        let reason = self
-            .finish_reason
-            .filter(|_| self.complete)
-            .ok_or(TransportError::Truncated)?;
-        if !self.has_text {
-            return Err(TransportError::EmptyResponse);
-        }
-        Ok((reason, delta))
+        let previous = deltas.len();
+        self.leading_tag.finish(&mut deltas);
+        self.check_output_limit(&mut deltas, previous);
+        let result = match (self.take_frame_error(), self.complete, self.finish_reason) {
+            (Some(error), _, _) => Err(error),
+            (None, true, Some(reason)) if self.has_text => Ok(reason),
+            (None, true, Some(_)) => Err(TransportError::EmptyResponse),
+            _ => Err(TransportError::Truncated),
+        };
+        (deltas, result)
     }
 
-    fn decode_frame(&mut self, frame: &[u8]) -> Result<Option<String>, TransportError> {
+    fn decode_frame(
+        &mut self,
+        frame: &[u8],
+        output: &mut Vec<OutputFragment>,
+    ) -> Result<(), TransportError> {
         let frame = std::str::from_utf8(frame).map_err(|_| TransportError::InvalidResponse)?;
         let frame = frame.trim_matches(['\r', '\n']);
-        if frame.is_empty() {
-            return Ok(None);
+        if frame.is_empty() || self.complete {
+            return Ok(());
         }
         if self.protocol == "ollama_chat" {
             let value: Value =
@@ -439,10 +453,13 @@ impl StreamDecoder {
                 });
                 self.complete = true;
             }
-            return Ok(value
-                .pointer("/message/content")
-                .and_then(Value::as_str)
-                .map(str::to_owned));
+            push_reasoning(
+                output,
+                anychat_core::ReasoningKind::Thinking,
+                value.pointer("/message/thinking"),
+            );
+            push_answer(output, value.pointer("/message/content"));
+            return Ok(());
         }
 
         let normalized = frame.replace("\r\n", "\n");
@@ -457,11 +474,11 @@ impl StreamDecoder {
         }
         let data = data_lines.join("\n");
         if data.is_empty() {
-            return Ok(None);
+            return Ok(());
         }
         if data == "[DONE]" && self.protocol == "openai_chat_completions" {
             self.complete = true;
-            return Ok(None);
+            return Ok(());
         }
         let value: Value =
             serde_json::from_str(&data).map_err(|_| TransportError::InvalidResponse)?;
@@ -476,8 +493,27 @@ impl StreamDecoder {
             .and_then(Value::as_str)
             .unwrap_or(&event_name);
         self.capture_usage(&value);
-        let delta = match self.protocol.as_str() {
+        match self.protocol.as_str() {
             "openai_chat_completions" => {
+                let thought = value.pointer("/choices/0/delta/reasoning_content");
+                if thought
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| !text.is_empty())
+                {
+                    self.leading_tag.prefer_structured(output);
+                    push_reasoning(output, anychat_core::ReasoningKind::Thinking, thought);
+                }
+                if let Some(delta) = value
+                    .pointer("/choices/0/delta/content")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        value
+                            .pointer("/choices/0/delta/refusal")
+                            .and_then(Value::as_str)
+                    })
+                {
+                    self.leading_tag.push(delta, output);
+                }
                 if let Some(reason) = value
                     .pointer("/choices/0/finish_reason")
                     .and_then(Value::as_str)
@@ -492,12 +528,6 @@ impl StreamDecoder {
                         _ => return Err(TransportError::InvalidResponse),
                     });
                 }
-                value
-                    .pointer("/choices/0/delta/content")
-                    .filter(|content| !content.is_null())
-                    .or_else(|| value.pointer("/choices/0/delta/refusal"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
             }
             "openai_responses" => {
                 match event_type {
@@ -534,19 +564,22 @@ impl StreamDecoder {
                     }
                     _ => {}
                 }
-                if matches!(
-                    event_type,
-                    "response.output_text.delta" | "response.refusal.delta"
-                ) {
-                    Some(
-                        value
+                match event_type {
+                    "response.output_text.delta" | "response.refusal.delta" => {
+                        let delta = value
                             .get("delta")
                             .and_then(Value::as_str)
-                            .ok_or(TransportError::InvalidResponse)?
-                            .to_owned(),
-                    )
-                } else {
-                    None
+                            .ok_or(TransportError::InvalidResponse)?;
+                        output.push(OutputFragment::Answer(delta.to_owned()));
+                    }
+                    "response.reasoning_summary_text.delta" => {
+                        push_reasoning(
+                            output,
+                            anychat_core::ReasoningKind::Summary,
+                            value.get("delta"),
+                        );
+                    }
+                    _ => {}
                 }
             }
             "anthropic_messages" => {
@@ -566,21 +599,58 @@ impl StreamDecoder {
                         },
                     );
                 }
-                if event_type == "content_block_start"
-                    && value.pointer("/content_block/type").and_then(Value::as_str)
-                        == Some("tool_use")
-                {
-                    return Err(TransportError::UnsupportedContent);
+                let index = value.get("index").and_then(Value::as_u64);
+                match event_type {
+                    "content_block_start" => {
+                        match value.pointer("/content_block/type").and_then(Value::as_str) {
+                            Some("tool_use") => return Err(TransportError::UnsupportedContent),
+                            Some("thinking") => {
+                                if let Some(index) = index {
+                                    self.anthropic_blocks.insert(index, true);
+                                }
+                                push_reasoning(
+                                    output,
+                                    anychat_core::ReasoningKind::Summary,
+                                    value.pointer("/content_block/thinking"),
+                                );
+                            }
+                            Some("text") => {
+                                if let Some(index) = index {
+                                    self.anthropic_blocks.insert(index, false);
+                                }
+                                push_answer(output, value.pointer("/content_block/text"));
+                            }
+                            _ => {}
+                        }
+                    }
+                    "content_block_delta" => {
+                        let block = index
+                            .and_then(|index| self.anthropic_blocks.get(&index))
+                            .copied();
+                        match value.pointer("/delta/type").and_then(Value::as_str) {
+                            Some("thinking_delta") if block != Some(false) => {
+                                push_reasoning(
+                                    output,
+                                    anychat_core::ReasoningKind::Summary,
+                                    value.pointer("/delta/thinking"),
+                                );
+                            }
+                            Some("text_delta") | None if block != Some(true) => {
+                                push_answer(output, value.pointer("/delta/text"));
+                            }
+                            _ => {}
+                        }
+                    }
+                    "content_block_stop" => {
+                        if let Some(index) = index {
+                            self.anthropic_blocks.remove(&index);
+                        }
+                    }
+                    _ => {}
                 }
-                value
-                    .pointer("/delta/text")
-                    .and_then(Value::as_str)
-                    .filter(|_| event_type == "content_block_delta")
-                    .map(str::to_owned)
             }
             "gemini_generate_content" => {
                 let candidates = value.get("candidates").and_then(Value::as_array);
-                let mut text = String::new();
                 if let Some(candidates) = candidates {
                     if let Some(candidate) = candidates.first() {
                         if let Some(parts) = candidate
@@ -591,12 +661,14 @@ impl StreamDecoder {
                                 if part.get("functionCall").is_some() {
                                     return Err(TransportError::UnsupportedContent);
                                 }
-                                if let Some(part_text) =
-                                    part.get("text").and_then(Value::as_str).filter(|_| {
-                                        part.get("thought").and_then(Value::as_bool) != Some(true)
-                                    })
-                                {
-                                    text.push_str(part_text);
+                                if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                                    push_reasoning(
+                                        output,
+                                        anychat_core::ReasoningKind::Summary,
+                                        part.get("text"),
+                                    );
+                                } else {
+                                    push_answer(output, part.get("text"));
                                 }
                             }
                         }
@@ -619,11 +691,10 @@ impl StreamDecoder {
                 if value.pointer("/promptFeedback/blockReason").is_some() {
                     return Err(TransportError::Filtered);
                 }
-                (!text.is_empty()).then_some(text)
             }
             _ => return Err(TransportError::InvalidResponse),
         };
-        Ok(delta)
+        Ok(())
     }
 
     fn capture_usage(&mut self, value: &Value) {
@@ -668,6 +739,28 @@ impl StreamDecoder {
     }
 }
 
+fn push_answer(output: &mut Vec<OutputFragment>, value: Option<&Value>) {
+    if let Some(text) = value
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+    {
+        output.push(OutputFragment::Answer(text.to_owned()));
+    }
+}
+
+fn push_reasoning(
+    output: &mut Vec<OutputFragment>,
+    kind: anychat_core::ReasoningKind,
+    value: Option<&Value>,
+) {
+    if let Some(text) = value
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+    {
+        output.push(OutputFragment::Reasoning(kind, text.to_owned()));
+    }
+}
+
 fn frame_boundary(buffer: &[u8], protocol: &str) -> Option<(usize, usize)> {
     if protocol == "ollama_chat" {
         return buffer
@@ -686,10 +779,6 @@ fn frame_boundary(buffer: &[u8], protocol: &str) -> Option<(usize, usize)> {
         index += 1;
     }
     None
-}
-
-fn contains_frame_boundary(buffer: &[u8], protocol: &str) -> bool {
-    frame_boundary(buffer, protocol).is_some()
 }
 
 fn chat_request(
@@ -712,7 +801,9 @@ fn chat_request(
         }
         values
     };
-    let body = match call.protocol.as_str() {
+    let reasoning = ReasoningOptions::parse(&call.protocol, &call.compat_options)
+        .ok_or(TransportError::InvalidTarget)?;
+    let (endpoint, mut body) = match call.protocol.as_str() {
         "openai_chat_completions" => {
             let mut body = json!({"model":call.upstream_model_id,"messages":messages_with_system(),"stream":true});
             if let Some(limit) = max_output_tokens {
@@ -779,6 +870,7 @@ fn chat_request(
             if !system.is_empty() {
                 body["systemInstruction"] = json!({"parts":[{"text":system}]});
             }
+            reasoning.apply(&mut body);
             return Ok((Method::POST, url, body));
         }
         "ollama_chat" => {
@@ -793,7 +885,8 @@ fn chat_request(
         }
         _ => return Err(TransportError::InvalidTarget),
     };
-    Ok((Method::POST, append_path(base, body.0)?, body.1))
+    reasoning.apply(&mut body);
+    Ok((Method::POST, append_path(base, endpoint)?, body))
 }
 
 pub(crate) fn normalize_gemini_model_id(model_id: &str) -> Result<String, TransportError> {
@@ -1013,6 +1106,146 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_thinking_is_kept_separate_from_answers_for_each_protocol() {
+        use anychat_core::ReasoningKind::{Summary, Thinking};
+        let examples = [
+            (
+                "openai_chat_completions",
+                r#"{"choices":[{"delta":{"reasoning_content":"thought","content":"answer"}}]}"#,
+                Thinking,
+            ),
+            (
+                "openai_responses",
+                r#"{"type":"response.reasoning_summary_text.delta","item_id":"rs_1","summary_index":0,"delta":"thought"}
+{"type":"response.reasoning_summary_text.done","item_id":"rs_1","summary_index":0,"text":"thought"}
+{"type":"response.output_text.delta","delta":"answer"}"#,
+                Summary,
+            ),
+            (
+                "anthropic_messages",
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"thought"}}
+{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"opaque"}}
+{"type":"content_block_stop","index":0}
+{"type":"content_block_start","index":1,"content_block":{"type":"text","text":"answer"}}"#,
+                Summary,
+            ),
+            (
+                "gemini_generate_content",
+                r#"{"candidates":[{"content":{"parts":[{"text":"thought","thought":true},{"thoughtSignature":"opaque"},{"text":"answer"}]}}]}"#,
+                Summary,
+            ),
+            (
+                "ollama_chat",
+                r#"{"message":{"thinking":"thought","content":"answer"},"done":false}"#,
+                Thinking,
+            ),
+        ];
+        for (protocol, frames, kind) in examples {
+            let wire = frames
+                .lines()
+                .map(|frame| {
+                    if protocol == "ollama_chat" {
+                        format!("{frame}\n")
+                    } else {
+                        format!("data: {frame}\n\n")
+                    }
+                })
+                .collect::<String>();
+            let mut decoder = StreamDecoder::new(protocol, ReasoningOptions::default());
+            let parts: Vec<_> = wire
+                .as_bytes()
+                .chunks(3)
+                .flat_map(|chunk| decoder.push(chunk))
+                .collect();
+            assert!(decoder.take_frame_error().is_none(), "{protocol}");
+            assert_eq!(
+                parts,
+                vec![
+                    OutputFragment::Reasoning(kind, "thought".into()),
+                    OutputFragment::Answer("answer".into()),
+                ],
+                "{protocol}"
+            );
+        }
+    }
+
+    #[test]
+    fn leading_think_extension_preserves_split_markers_and_reports_only_thinking_as_empty() {
+        let protocol = "openai_chat_completions";
+        let options = ReasoningOptions::parse(
+            protocol,
+            &json!({"reasoning":{"decode":"leading_think_tag"}}),
+        )
+        .unwrap();
+        let mut decoder = StreamDecoder::new(protocol, options);
+        let mut fragments = Vec::new();
+        for content in [" <thi", "nk>分析</th", "ink>答", "<think>正文"] {
+            let value = json!({"choices":[{"delta":{"content":content}}]});
+            fragments.extend(decoder.push(format!("data: {value}\n\n").as_bytes()));
+        }
+        assert_eq!(
+            fragments,
+            vec![
+                OutputFragment::Reasoning(anychat_core::ReasoningKind::Thinking, "分析".into()),
+                OutputFragment::ReasoningEnded,
+                OutputFragment::Answer("答".into()),
+                OutputFragment::Answer("<think>正文".into()),
+            ]
+        );
+
+        let mut decoder = StreamDecoder::new("ollama_chat", ReasoningOptions::default());
+        decoder.push(b"{\"message\":{\"thinking\":\"thought\"},\"done\":true}");
+        let (fragments, result) = decoder.finish();
+        assert_eq!(
+            fragments,
+            vec![OutputFragment::Reasoning(
+                anychat_core::ReasoningKind::Thinking,
+                "thought".into()
+            )]
+        );
+        assert!(matches!(result, Err(TransportError::EmptyResponse)));
+    }
+
+    #[test]
+    fn thinking_budget_and_request_options_are_scoped_to_their_protocol() {
+        let options = json!({"reasoning":{"request":"budget","budgetTokens":2048}});
+        assert!(ReasoningOptions::parse("ollama_chat", &options).is_none());
+        let options = ReasoningOptions::parse("anthropic_messages", &options).unwrap();
+        let limits = ModelTokenLimits {
+            output: Some(2500),
+            ..Default::default()
+        };
+        assert_eq!(options.output_limit(None, limits).unwrap(), Some(2500));
+        assert!(options.output_limit(Some(2048), limits).is_err());
+        assert!(options.output_limit(Some(2501), limits).is_err());
+        let mut body = json!({});
+        options.apply(&mut body);
+        assert_eq!(
+            body["thinking"],
+            json!({"type":"enabled","budget_tokens":2048})
+        );
+    }
+
+    fn answer_deltas(
+        decoder: &mut StreamDecoder,
+        bytes: &[u8],
+    ) -> Result<Vec<String>, TransportError> {
+        let deltas = decoder.push(bytes);
+        if deltas.is_empty() {
+            if let Some(error) = decoder.take_frame_error() {
+                return Err(error);
+            }
+        }
+        Ok(deltas
+            .into_iter()
+            .filter_map(|fragment| match fragment {
+                OutputFragment::Answer(text) => Some(text),
+                _ => None,
+            })
+            .collect())
+    }
+
+    #[test]
     fn local_http_accepts_literal_loopback_and_private_ips() {
         for host in [
             "127.0.0.1",
@@ -1058,84 +1291,96 @@ mod tests {
 
     #[test]
     fn chat_stream_decoder_handles_split_utf8_frames_and_terminal_marker() {
-        let mut decoder = StreamDecoder::new("openai_chat_completions");
+        let mut decoder =
+            StreamDecoder::new("openai_chat_completions", ReasoningOptions::default());
         let frame = "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n";
         let bytes = frame.as_bytes();
         let split = bytes.iter().position(|byte| *byte >= 0x80).unwrap() + 1;
-        assert!(decoder.push(&bytes[..split]).unwrap().is_empty());
-        assert_eq!(decoder.push(&bytes[split..]).unwrap(), vec!["你好"]);
-        decoder
-            .push(b"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n")
-            .unwrap();
-        decoder.push(b"data: [DONE]\n\n").unwrap();
-        assert_eq!(decoder.finish().unwrap(), ("stop", None));
+        assert!(answer_deltas(&mut decoder, &bytes[..split])
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            answer_deltas(&mut decoder, &bytes[split..]).unwrap(),
+            vec!["你好"]
+        );
+        answer_deltas(
+            &mut decoder,
+            b"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n",
+        )
+        .unwrap();
+        answer_deltas(&mut decoder, b"data: [DONE]\n\n").unwrap();
+        assert_eq!(decoder.finish().1.unwrap(), "stop");
     }
 
     #[test]
     fn ollama_requires_done_frame_and_extracts_message_content() {
-        let mut decoder = StreamDecoder::new("ollama_chat");
+        let mut decoder = StreamDecoder::new("ollama_chat", ReasoningOptions::default());
         assert_eq!(
-            decoder
-                .push(b"{\"message\":{\"content\":\"hello\"},\"done\":false}\n")
-                .unwrap(),
+            answer_deltas(
+                &mut decoder,
+                b"{\"message\":{\"content\":\"hello\"},\"done\":false}\n"
+            )
+            .unwrap(),
             vec!["hello"]
         );
-        decoder.push(b"{\"done\":true}\n").unwrap();
-        decoder.finish().unwrap();
+        answer_deltas(&mut decoder, b"{\"done\":true}\n").unwrap();
+        decoder.finish().1.unwrap();
     }
 
     #[test]
     fn responses_stream_waits_for_response_completion() {
-        let mut decoder = StreamDecoder::new("openai_responses");
+        let mut decoder = StreamDecoder::new("openai_responses", ReasoningOptions::default());
         let delta = b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"answer\"}\n\n";
-        assert_eq!(decoder.push(delta).unwrap(), vec!["answer"]);
-        decoder
-            .push(b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n")
+        assert_eq!(answer_deltas(&mut decoder, delta).unwrap(), vec!["answer"]);
+        answer_deltas(&mut decoder, b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n")
             .unwrap();
-        decoder.finish().unwrap();
+        decoder.finish().1.unwrap();
     }
 
     #[test]
     fn anthropic_ping_does_not_complete_the_message() {
-        let mut decoder = StreamDecoder::new("anthropic_messages");
-        decoder
-            .push(b"event: ping\ndata: {\"type\":\"ping\"}\n\n")
-            .unwrap();
+        let mut decoder = StreamDecoder::new("anthropic_messages", ReasoningOptions::default());
+        answer_deltas(&mut decoder, b"event: ping\ndata: {\"type\":\"ping\"}\n\n").unwrap();
         assert_eq!(
-            decoder
-                .push(b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n")
+            answer_deltas(&mut decoder, b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n")
                 .unwrap(),
             vec!["hello"]
         );
-        decoder
-            .push(
-                b"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
-            )
-            .unwrap();
-        decoder
-            .push(b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
-            .unwrap();
-        decoder.finish().unwrap();
+        answer_deltas(
+            &mut decoder,
+            b"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+        )
+        .unwrap();
+        answer_deltas(
+            &mut decoder,
+            b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        )
+        .unwrap();
+        decoder.finish().1.unwrap();
     }
 
     #[test]
     fn gemini_finish_reason_closes_the_stream_and_missing_finish_is_truncated() {
-        let mut decoder = StreamDecoder::new("gemini_generate_content");
+        let mut decoder =
+            StreamDecoder::new("gemini_generate_content", ReasoningOptions::default());
         assert_eq!(
-            decoder
-                .push(b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n")
+            answer_deltas(&mut decoder, b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n")
                 .unwrap(),
             vec!["ok"]
         );
-        decoder.finish().unwrap();
+        decoder.finish().1.unwrap();
 
-        let mut truncated = StreamDecoder::new("gemini_generate_content");
-        truncated
-            .push(
-                b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]}}]}\n\n",
-            )
-            .unwrap();
-        assert!(matches!(truncated.finish(), Err(TransportError::Truncated)));
+        let mut truncated =
+            StreamDecoder::new("gemini_generate_content", ReasoningOptions::default());
+        answer_deltas(
+            &mut truncated,
+            b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]}}]}\n\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            truncated.finish().1,
+            Err(TransportError::Truncated)
+        ));
     }
 
     #[test]
@@ -1209,9 +1454,13 @@ mod tests {
 
     #[test]
     fn a_filter_signal_preserves_text_from_an_earlier_frame_in_the_same_chunk() {
-        let mut decoder = StreamDecoder::new("openai_chat_completions");
+        let mut decoder =
+            StreamDecoder::new("openai_chat_completions", ReasoningOptions::default());
         let frames = b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\ndata: {\"choices\":[{\"finish_reason\":\"content_filter\"}]}\n\n";
-        assert_eq!(decoder.push(frames).unwrap(), vec!["partial"]);
+        assert_eq!(
+            answer_deltas(&mut decoder, frames).unwrap(),
+            vec!["partial"]
+        );
         assert!(matches!(
             decoder.take_frame_error(),
             Some(TransportError::Filtered)

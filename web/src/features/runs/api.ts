@@ -19,7 +19,28 @@ export type ConversationSummary = {
   lastActivityAt: number;
 };
 
-export type RunSnapshot = {
+export type RunReasoning = {
+  kind: 'thinking' | 'summary';
+  startedAt: number;
+  endedAt: number | null;
+  truncated: boolean;
+  text?: string;
+};
+
+export type RunOutput = {
+  answerStartedAt?: number | null;
+  reasoning?: RunReasoning | null;
+};
+
+type RunEventIdentity = { epoch: string; runId: string; revision: number };
+type RunIncrement = RunEventIdentity & RunOutput & { baseRevision: number };
+export type RunSseEvent =
+  | { type: 'snapshot'; payload: RunSnapshot & RunEventIdentity }
+  | { type: 'terminal'; payload: RunSnapshot & RunEventIdentity }
+  | { type: 'delta'; payload: RunIncrement & { textDelta: string; reasoningDelta?: string | null } }
+  | { type: 'state'; payload: RunIncrement & { state: string; dispatchState: string } };
+
+export type RunSnapshot = RunOutput & {
   runId: string;
   turnId: string;
   conversationId: string;
@@ -124,9 +145,7 @@ export async function watchRun(
   runId: string,
   epoch: string,
   signal: AbortSignal,
-  onSnapshot: (snapshot: RunSnapshot) => void,
-  onDelta: (delta: string, revision: number) => void,
-  onState: (state: string, dispatchState: string, revision: number) => void,
+  onEvent: (event: RunSseEvent) => 'applied' | 'ignored' | 'resync',
   onSessionExpired: () => void,
 ): Promise<void> {
   while (!signal.aborted) {
@@ -150,51 +169,44 @@ export async function watchRun(
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
-      let terminal = false;
-      while (!signal.aborted) {
-        const { value, done } = await reader.read();
-        buffer += decoder.decode(value, { stream: !done });
-        buffer = buffer.replaceAll('\r\n', '\n');
-        let boundary = buffer.indexOf('\n\n');
-        while (boundary >= 0) {
-          const frame = buffer.slice(0, boundary);
-          buffer = buffer.slice(boundary + 2);
-          const eventName = frame.split('\n').find((line) => line.startsWith('event:'))?.slice(6).trim();
-          const data = frame
-            .split('\n')
-            .filter((line) => line.startsWith('data:'))
-            .map((line) => line.slice(5).trimStart())
-            .join('\n');
-          if (data) {
-            const payload = JSON.parse(data) as RunSnapshot & {
-              textDelta?: string;
-              baseRevision?: number;
-              dispatchState?: string;
-            };
-            if (eventName === 'snapshot' || eventName === 'terminal') {
-              onSnapshot(payload);
-              if (eventName === 'terminal') terminal = true;
-            } else if (eventName === 'delta' && payload.textDelta !== undefined) {
-              onDelta(payload.textDelta, payload.revision);
-            } else if (eventName === 'state' && payload.dispatchState) {
-              onState(payload.state, payload.dispatchState, payload.revision);
+      try {
+        while (!signal.aborted) {
+          const { value, done } = await reader.read();
+          buffer += decoder.decode(value, { stream: !done });
+          buffer = buffer.replaceAll('\r\n', '\n');
+          let boundary = buffer.indexOf('\n\n');
+          while (boundary >= 0) {
+            const frame = buffer.slice(0, boundary);
+            buffer = buffer.slice(boundary + 2);
+            const lines = frame.split('\n');
+            const type = lines.find((line) => line.startsWith('event:'))?.slice(6).trim();
+            const data = lines.filter((line) => line.startsWith('data:'))
+              .map((line) => line.slice(5).trimStart()).join('\n');
+            if (data && (type === 'snapshot' || type === 'terminal' || type === 'delta' || type === 'state')) {
+              const payload = JSON.parse(data);
+              if (payload?.epoch !== epoch || payload?.runId !== runId) {
+                throw Error('任务事件与当前会话不匹配。');
+              }
+              const applied = onEvent({ type, payload });
+              if (applied === 'resync') throw Error('任务事件版本不连续。');
+              if (type === 'terminal' && applied !== 'ignored') return;
             }
+            boundary = buffer.indexOf('\n\n');
           }
-          boundary = buffer.indexOf('\n\n');
+          if (done) break;
         }
-        if (terminal || done) break;
+      } finally {
+        await reader.cancel().catch(() => undefined);
       }
-      await reader.cancel().catch(() => undefined);
-      if (terminal || signal.aborted) return;
     } catch (error) {
       if (signal.aborted) return;
       if (error instanceof DOMException && error.name === 'AbortError') return;
     }
     await new Promise<void>((resolve) => window.setTimeout(resolve, 500));
     if (signal.aborted) return;
-    const snapshot = await api<RunSnapshot>(`/api/v1/runs/${runId}`, epoch).catch(() => null);
-    if (snapshot) {
-      onSnapshot(snapshot);
+    const snapshot = await api<RunSnapshot>(`/api/v1/runs/${runId}`, epoch, { signal }).catch(() => null);
+    if (snapshot?.runId === runId && !signal.aborted) {
+      onEvent({ type: 'snapshot', payload: { ...snapshot, epoch } });
       if (isTerminal(snapshot.state)) return;
     }
   }

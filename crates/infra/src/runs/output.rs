@@ -41,6 +41,7 @@ pub(crate) struct ActiveOutput {
     pub revision: i64,
     pub saved_revision: i64,
     pub reasoning_saved: bool,
+    pub response_observed: bool,
 }
 
 impl ActiveOutput {
