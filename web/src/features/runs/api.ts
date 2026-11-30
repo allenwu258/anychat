@@ -23,6 +23,8 @@ export type RunSnapshot = {
   revision: number;
   text: string;
   errorCode: string | null;
+  finishReason: string | null;
+  usage: { inputTokens?: number; outputTokens?: number; totalTokens?: number; cachedInputTokens?: number; reasoningTokens?: number } | null;
   createdAt: number;
   startedAt: number | null;
   finishedAt: number | null;

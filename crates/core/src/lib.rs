@@ -5,6 +5,14 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+mod providers;
+
+pub use providers::{
+    provider_presets, provider_protocols, CatalogCandidate, CatalogRefreshResult, ModelRecord,
+    ProviderCheckResult, ProviderError, ProviderPreset, ProviderProtocol, ProviderRecord,
+    ProviderService, ProviderSettings, ProviderWrite,
+};
+
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
 pub enum RuntimeMode {
     Desktop,
@@ -81,6 +89,7 @@ pub struct RunRequest {
     pub expected_conversation_version: i64,
     pub expected_provider_revision: Option<i64>,
     pub expected_model_route_revision: Option<i64>,
+    pub model_id: Option<Uuid>,
     pub draft_version: Option<i64>,
     pub text: String,
 }
@@ -110,9 +119,26 @@ pub struct RunSnapshot {
     pub revision: i64,
     pub text: String,
     pub error_code: Option<String>,
+    pub finish_reason: Option<String>,
+    pub usage: Option<RunUsage>,
     pub created_at: i64,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RunUsage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
@@ -166,6 +192,10 @@ pub enum RunError {
     RunActive,
     #[error("workspace storage failed: {0}")]
     Storage(String),
+    #[error("the selected model is unavailable")]
+    ModelUnavailable,
+    #[error("provider or model configuration changed")]
+    ProviderChanged,
 }
 
 #[async_trait]

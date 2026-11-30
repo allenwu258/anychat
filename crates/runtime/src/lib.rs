@@ -177,7 +177,8 @@ impl Runtime {
             RuntimeMode::Desktop.as_str(),
             [origin.clone()],
         )
-        .with_run_service(Arc::new(infrastructure.clone()));
+        .with_run_service(Arc::new(infrastructure.clone()))
+        .with_provider_service(Arc::new(infrastructure.clone()));
         let router = app_router(api_context.clone());
         let shutdown = CancellationToken::new();
         let server = spawn_plain_listener(listener, router, shutdown.clone())?;
@@ -268,6 +269,7 @@ impl Runtime {
             [backend_origin.clone()],
         )
         .with_run_service(Arc::new(infrastructure.clone()))
+        .with_provider_service(Arc::new(infrastructure.clone()))
         .with_stream_limit(stream_limit.clone());
         let frontend_context = ApiContext::new(
             auth.clone(),
@@ -276,6 +278,7 @@ impl Runtime {
             frontend_origins.clone(),
         )
         .with_run_service(Arc::new(infrastructure.clone()))
+        .with_provider_service(Arc::new(infrastructure.clone()))
         .with_stream_limit(stream_limit)
         .with_secure_transport(secure_transport);
 
@@ -880,6 +883,160 @@ mod tests {
             serde_json::from_str(meta.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert!(meta_body["dataVersion"].as_u64().unwrap() >= 4);
         runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn desktop_provider_directory_probe_and_chat_use_a_loopback_upstream() {
+        use axum::{
+            http::StatusCode,
+            response::IntoResponse,
+            routing::{get, post},
+            Json, Router,
+        };
+        use serde_json::{json, Value};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_url = format!("http://{}/api", listener.local_addr().unwrap());
+        let upstream = tokio::spawn(async move {
+            let router = Router::new()
+                .route(
+                    "/api/tags",
+                    get(|| async { Json(json!({"models":[{"name":"fixture:latest"}]})) }),
+                )
+                .route(
+                    "/api/chat",
+                    post(|Json(body): Json<Value>| async move {
+                        let user = &body["messages"].as_array().unwrap().last().unwrap()["content"];
+                        let budget = &body["options"]["num_predict"];
+                        let valid = body["model"] == "fixture:latest"
+                            && body["stream"] == true
+                            && ((user == "请回复：连接成功" && budget == 64)
+                                || (user == "你好上游" && budget == 1024));
+                        if !valid {
+                            return StatusCode::BAD_REQUEST.into_response();
+                        }
+                        (
+                            [("Content-Type", "application/x-ndjson")],
+                            concat!(
+                                "{\"message\":{\"content\":\"上游回复\"},\"done\":false}\n",
+                                "{\"done\":true,\"done_reason\":\"length\",\"prompt_eval_count\":5,\"eval_count\":7}\n",
+                            ),
+                        )
+                            .into_response()
+                    }),
+                );
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let temporary = tempfile::tempdir().unwrap();
+        let runtime =
+            Runtime::start_desktop(RuntimePlan::desktop(temporary.path().join("workspace")))
+                .await
+                .unwrap();
+        let origin = runtime.desktop_origin().unwrap();
+        let ticket = runtime.issue_ticket(ApiEntry::Desktop, origin).unwrap();
+        let bootstrap = raw_http(
+            origin,
+            "POST",
+            "/api/v1/bootstrap",
+            &[("Origin", origin), ("Content-Type", "application/json")],
+            &json!({"ticket": ticket.token}).to_string(),
+        )
+        .await;
+        let bootstrap: Value =
+            serde_json::from_str(bootstrap.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let authorization = format!("Bearer {}", bootstrap["sessionToken"].as_str().unwrap());
+        let headers = [
+            ("Origin", origin),
+            ("Authorization", authorization.as_str()),
+            ("X-Workspace-Epoch", bootstrap["epoch"].as_str().unwrap()),
+            ("Content-Type", "application/json"),
+        ];
+        let request = |method: &'static str, path: String, body: Value, status: &'static str| async move {
+            let response = raw_http(origin, method, &path, &headers, &body.to_string()).await;
+            assert!(response.starts_with(status), "{method} {path}: {response}");
+            serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+        };
+        let provider = request(
+            "POST",
+            "/api/v1/providers".into(),
+            json!({
+                "name":"Fixture Ollama", "baseUrl":upstream_url, "protocol":"ollama_chat",
+                "connectionKind":"local", "authKind":"none", "compatOptions":{}
+            }),
+            "HTTP/1.1 201",
+        )
+        .await;
+        let provider_path = format!("/api/v1/providers/{}", provider["id"].as_str().unwrap());
+        let probe = request(
+            "POST",
+            format!("{provider_path}/test"),
+            json!({}),
+            "HTTP/1.1 200",
+        )
+        .await;
+        assert_eq!(probe["status"], "passed");
+        let catalog = request(
+            "POST",
+            format!("{provider_path}/models/refresh"),
+            json!({}),
+            "HTTP/1.1 200",
+        )
+        .await;
+        assert_eq!(catalog["candidates"][0]["upstreamId"], "fixture:latest");
+        let model = request("POST", format!("{provider_path}/models"), json!({
+            "expectedProviderVersion":provider["version"], "upstreamId":"fixture:latest", "displayName":"Fixture"
+        }), "HTTP/1.1 201").await;
+        assert_eq!(model["source"], "discovered");
+        let probe = request(
+            "POST",
+            format!("/api/v1/models/{}/test", model["id"].as_str().unwrap()),
+            json!({}),
+            "HTTP/1.1 200",
+        )
+        .await;
+        assert_eq!(probe["status"], "passed");
+        let options = request(
+            "GET",
+            "/api/v1/chat-options".into(),
+            Value::Null,
+            "HTTP/1.1 200",
+        )
+        .await;
+        let model = &options["models"][0];
+        assert_eq!(model["chatMode"], "supported");
+        assert_eq!(model["id"], options["defaultModelId"]);
+        assert!(model.get("baseUrl").is_none());
+        let conversation = request(
+            "POST",
+            "/api/v1/conversations".into(),
+            json!({}),
+            "HTTP/1.1 201",
+        )
+        .await;
+        let accepted = request("POST", format!("/api/v1/conversations/{}/runs", conversation["id"].as_str().unwrap()), json!({
+            "kind":"send", "clientRequestId":uuid::Uuid::new_v4(), "expectedConversationVersion":conversation["version"],
+            "modelId":model["id"], "expectedProviderRevision":model["providerRevision"],
+            "expectedModelRouteRevision":model["modelRouteRevision"], "text":"你好上游"
+        }), "HTTP/1.1 202").await;
+        let run_path = format!("/api/v1/runs/{}", accepted["runId"].as_str().unwrap());
+        let snapshot = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let state = request("GET", run_path.clone(), Value::Null, "HTTP/1.1 200").await;
+                if matches!(state["state"].as_str(), Some("succeeded" | "failed")) {
+                    break state;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(snapshot["state"], "succeeded", "{snapshot}");
+        assert_eq!(snapshot["text"], "上游回复");
+        assert_eq!(snapshot["finishReason"], "length");
+        assert_eq!(snapshot["usage"], json!({"inputTokens":5,"outputTokens":7}));
+        runtime.shutdown().await;
+        upstream.abort();
     }
 
     #[tokio::test]

@@ -16,6 +16,8 @@ use tokio::sync::{broadcast, Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+mod provider_transport;
+mod providers;
 mod runs;
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
@@ -81,6 +83,8 @@ pub enum InfrastructureError {
     InvalidUuid(#[from] uuid::Error),
     #[error("system clock is before the Unix epoch")]
     InvalidSystemClock,
+    #[error("provider HTTP client initialization failed: {0}")]
+    ProviderTransport(String),
 }
 
 #[derive(Debug, Clone)]
@@ -92,6 +96,8 @@ pub struct Infrastructure {
     workspace_info: WorkspaceInfo,
     run_events: Arc<StdMutex<HashMap<Uuid, broadcast::Sender<RunEvent>>>>,
     run_cancellations: Arc<StdMutex<HashMap<Uuid, RunCancellation>>>,
+    provider_http: reqwest::Client,
+    credential_cache: Arc<StdMutex<HashMap<Uuid, String>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +153,13 @@ impl Infrastructure {
         MIGRATOR.run(&pool).await?;
         validate_foreign_keys(&pool).await?;
         let workspace_info = initialize_workspace(&pool).await?;
+        let provider_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(300))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .map_err(|error| InfrastructureError::ProviderTransport(error.to_string()))?;
 
         let infrastructure = Self {
             workspace_root,
@@ -156,8 +169,11 @@ impl Infrastructure {
             workspace_info,
             run_events: Arc::new(StdMutex::new(HashMap::new())),
             run_cancellations: Arc::new(StdMutex::new(HashMap::new())),
+            provider_http,
+            credential_cache: Arc::new(StdMutex::new(HashMap::new())),
         };
         infrastructure.recover_interrupted_runs().await?;
+        infrastructure.clean_startup_credential_queue().await;
         Ok(infrastructure)
     }
 

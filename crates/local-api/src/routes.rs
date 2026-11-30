@@ -1,7 +1,8 @@
 use std::{collections::HashSet, sync::Arc};
 
 use anychat_core::{
-    AcceptedRun, RunError, RunEvent, RunEventKind, RunRequest, RunService, RunSnapshot,
+    provider_presets, provider_protocols, AcceptedRun, ModelRecord, ProviderError, ProviderService,
+    ProviderWrite, RunError, RunEvent, RunEventKind, RunRequest, RunService, RunSnapshot,
 };
 use async_stream::stream;
 use axum::{
@@ -40,6 +41,7 @@ pub struct ApiContext {
     pub entry: ApiEntry,
     pub runtime_mode: &'static str,
     pub runs: Option<std::sync::Arc<dyn RunService>>,
+    pub providers: Option<std::sync::Arc<dyn ProviderService>>,
     stream_limit: Arc<Semaphore>,
     allowed_origins: HashSet<String>,
     allowed_hosts: HashSet<String>,
@@ -64,6 +66,7 @@ impl ApiContext {
             entry,
             runtime_mode,
             runs: None,
+            providers: None,
             stream_limit: Arc::new(Semaphore::new(if entry == ApiEntry::Desktop {
                 4
             } else {
@@ -77,6 +80,11 @@ impl ApiContext {
 
     pub fn with_run_service(mut self, runs: std::sync::Arc<dyn RunService>) -> Self {
         self.runs = Some(runs);
+        self
+    }
+
+    pub fn with_provider_service(mut self, providers: std::sync::Arc<dyn ProviderService>) -> Self {
+        self.providers = Some(providers);
         self
     }
 
@@ -208,6 +216,66 @@ impl ApiError {
                 error.body.retryable = true;
                 error
             }
+            RunError::ModelUnavailable => Self::new(
+                StatusCode::CONFLICT,
+                "MODEL_UNAVAILABLE",
+                "The selected model is unavailable. Choose an enabled and verified model route.",
+            ),
+            RunError::ProviderChanged => Self::new(
+                StatusCode::CONFLICT,
+                "PROVIDER_CHANGED",
+                "Provider settings changed. Refresh the model selection and retry.",
+            ),
+        }
+    }
+
+    fn from_provider(error: ProviderError) -> Self {
+        match error {
+            ProviderError::InvalidInput => Self::new(
+                StatusCode::BAD_REQUEST,
+                "INVALID_PROVIDER",
+                "The provider configuration is invalid.",
+            ),
+            ProviderError::NotFound => Self::new(
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                "The provider or model was not found.",
+            ),
+            ProviderError::VersionConflict => Self::new(
+                StatusCode::CONFLICT,
+                "PROVIDER_VERSION_CONFLICT",
+                "The provider changed. Reload it before saving.",
+            ),
+            ProviderError::RemoteDisabled => Self::new(
+                StatusCode::CONFLICT,
+                "REMOTE_DISABLED",
+                "Remote connections are disabled in workspace settings.",
+            ),
+            ProviderError::RemoteConfirmationRequired => Self::new(
+                StatusCode::CONFLICT,
+                "REMOTE_CONFIRMATION_REQUIRED",
+                "Confirm this remote endpoint before connecting.",
+            ),
+            ProviderError::CredentialMissing => Self::new(
+                StatusCode::CONFLICT,
+                "CREDENTIAL_MISSING",
+                "Configure a credential for this provider.",
+            ),
+            ProviderError::UnsupportedOperation => Self::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "PROVIDER_OPERATION_UNAVAILABLE",
+                "This operation is unavailable for the provider protocol.",
+            ),
+            ProviderError::Upstream(_) => Self::new(
+                StatusCode::BAD_GATEWAY,
+                "UPSTREAM_FAILED",
+                "The upstream provider request failed.",
+            ),
+            ProviderError::Storage(_) => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "STORAGE_UNAVAILABLE",
+                "The provider operation could not be completed.",
+            ),
         }
     }
 }
@@ -227,6 +295,53 @@ pub fn routes(context: ApiContext) -> Router {
         .route("/api/v1/health", get(health))
         .route("/api/v1/bootstrap", post(bootstrap))
         .route("/api/v1/meta", get(meta))
+        .route("/api/v1/provider-protocols", get(list_provider_protocols))
+        .route("/api/v1/chat-options", get(chat_options))
+        .route("/api/v1/provider-presets", get(list_provider_presets))
+        .route("/api/v1/provider-settings", get(get_provider_settings))
+        .route(
+            "/api/v1/provider-settings/remote",
+            axum::routing::put(set_remote_enabled),
+        )
+        .route(
+            "/api/v1/provider-settings/default-model",
+            axum::routing::put(set_default_model),
+        )
+        .route(
+            "/api/v1/providers",
+            get(list_providers).post(create_provider),
+        )
+        .route(
+            "/api/v1/providers/{provider_id}",
+            get(get_provider)
+                .patch(update_provider)
+                .delete(delete_provider),
+        )
+        .route(
+            "/api/v1/providers/{provider_id}/credential",
+            axum::routing::put(put_credential).delete(clear_credential),
+        )
+        .route(
+            "/api/v1/providers/{provider_id}/confirm-remote",
+            post(confirm_remote),
+        )
+        .route(
+            "/api/v1/providers/{provider_id}/test",
+            post(test_connection),
+        )
+        .route(
+            "/api/v1/providers/{provider_id}/models",
+            get(list_models).post(add_model),
+        )
+        .route(
+            "/api/v1/providers/{provider_id}/models/refresh",
+            post(refresh_models),
+        )
+        .route(
+            "/api/v1/models/{model_id}",
+            axum::routing::patch(update_model).delete(delete_model),
+        )
+        .route("/api/v1/models/{model_id}/test", post(test_model))
         .route("/api/v1/workspace/events", get(workspace_events))
         .route(
             "/api/v1/conversations",
@@ -294,6 +409,395 @@ async fn meta(
         claims.scope,
         data_version,
     )))
+}
+
+async fn list_provider_protocols() -> Json<Vec<anychat_core::ProviderProtocol>> {
+    Json(provider_protocols())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatModelOption {
+    id: Uuid,
+    display_name: String,
+    provider_name: String,
+    connection_kind: String,
+    provider_revision: i64,
+    model_route_revision: i64,
+    chat_mode: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatOptions {
+    default_model_id: Option<Uuid>,
+    models: Vec<ChatModelOption>,
+}
+
+async fn chat_options(State(context): State<ApiContext>) -> Result<Json<ChatOptions>, ApiError> {
+    let service = providers_service(&context)?;
+    let settings = service
+        .provider_settings()
+        .await
+        .map_err(ApiError::from_provider)?;
+    let providers = service
+        .list_providers()
+        .await
+        .map_err(ApiError::from_provider)?;
+    let mut models = Vec::new();
+    for provider in providers.into_iter().filter(|provider| {
+        provider.enabled
+            && provider.credential_status != "missing"
+            && (provider.connection_kind == "local"
+                || (settings.remote_enabled && provider.remote_confirmed))
+    }) {
+        let entries = match service.list_models(provider.id).await {
+            Ok(entries) => entries,
+            Err(ProviderError::NotFound) => continue,
+            Err(error) => return Err(ApiError::from_provider(error)),
+        };
+        models.extend(
+            entries
+                .into_iter()
+                .filter(|model| {
+                    model.enabled
+                        && model.routing_state == "ready"
+                        && matches!(model.chat_mode.as_str(), "supported" | "manual_unverified")
+                })
+                .map(|model| ChatModelOption {
+                    id: model.id,
+                    display_name: model.alias.unwrap_or(model.display_name),
+                    provider_name: provider.name.clone(),
+                    connection_kind: provider.connection_kind.clone(),
+                    provider_revision: provider.execution_revision,
+                    model_route_revision: model.route_revision,
+                    chat_mode: model.chat_mode,
+                }),
+        );
+    }
+    Ok(Json(ChatOptions {
+        default_model_id: settings.default_model_id,
+        models,
+    }))
+}
+
+async fn list_provider_presets() -> Json<Vec<anychat_core::ProviderPreset>> {
+    Json(provider_presets())
+}
+
+async fn get_provider_settings(
+    State(context): State<ApiContext>,
+) -> Result<Json<anychat_core::ProviderSettings>, ApiError> {
+    providers_service(&context)?
+        .provider_settings()
+        .await
+        .map(Json)
+        .map_err(ApiError::from_provider)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RemoteSettingsRequest {
+    enabled: bool,
+}
+
+async fn set_remote_enabled(
+    State(context): State<ApiContext>,
+    Json(request): Json<RemoteSettingsRequest>,
+) -> Result<StatusCode, ApiError> {
+    providers_service(&context)?
+        .set_remote_enabled(request.enabled)
+        .await
+        .map_err(ApiError::from_provider)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DefaultModelRequest {
+    model_id: Option<Uuid>,
+}
+
+async fn set_default_model(
+    State(context): State<ApiContext>,
+    Json(request): Json<DefaultModelRequest>,
+) -> Result<StatusCode, ApiError> {
+    providers_service(&context)?
+        .set_default_model(request.model_id)
+        .await
+        .map_err(ApiError::from_provider)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_providers(
+    State(context): State<ApiContext>,
+) -> Result<Json<Vec<anychat_core::ProviderRecord>>, ApiError> {
+    providers_service(&context)?
+        .list_providers()
+        .await
+        .map(Json)
+        .map_err(ApiError::from_provider)
+}
+
+async fn create_provider(
+    State(context): State<ApiContext>,
+    Json(request): Json<ProviderWrite>,
+) -> Result<(StatusCode, Json<anychat_core::ProviderRecord>), ApiError> {
+    let provider = providers_service(&context)?
+        .create_provider(request)
+        .await
+        .map_err(ApiError::from_provider)?;
+    Ok((StatusCode::CREATED, Json(provider)))
+}
+
+async fn get_provider(
+    State(context): State<ApiContext>,
+    Path(provider_id): Path<Uuid>,
+) -> Result<Json<anychat_core::ProviderRecord>, ApiError> {
+    providers_service(&context)?
+        .list_providers()
+        .await
+        .map_err(ApiError::from_provider)?
+        .into_iter()
+        .find(|provider| provider.id == provider_id)
+        .map(Json)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                "The provider was not found.",
+            )
+        })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExpectedVersionRequest {
+    expected_version: i64,
+}
+
+async fn update_provider(
+    State(context): State<ApiContext>,
+    Path(provider_id): Path<Uuid>,
+    Json(request): Json<ProviderVersionedWrite>,
+) -> Result<Json<anychat_core::ProviderRecord>, ApiError> {
+    let provider = ProviderWrite {
+        preset_id: None,
+        preset_version: None,
+        name: request.name,
+        protocol: request.protocol,
+        base_url: request.base_url,
+        connection_kind: request.connection_kind,
+        auth_kind: request.auth_kind,
+        compat_options: request.compat_options,
+        enabled: request.enabled,
+    };
+    providers_service(&context)?
+        .update_provider(provider_id, request.expected_version, provider)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_provider)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProviderVersionedWrite {
+    expected_version: i64,
+    name: String,
+    protocol: String,
+    base_url: String,
+    connection_kind: String,
+    auth_kind: String,
+    #[serde(default = "empty_object")]
+    compat_options: Value,
+    #[serde(default = "enabled_by_default")]
+    enabled: bool,
+}
+
+fn empty_object() -> Value {
+    json!({})
+}
+fn enabled_by_default() -> bool {
+    true
+}
+
+async fn delete_provider(
+    State(context): State<ApiContext>,
+    Path(provider_id): Path<Uuid>,
+    Json(request): Json<ExpectedVersionRequest>,
+) -> Result<StatusCode, ApiError> {
+    providers_service(&context)?
+        .delete_provider(provider_id, request.expected_version)
+        .await
+        .map_err(ApiError::from_provider)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CredentialRequest {
+    expected_version: i64,
+    secret: String,
+}
+
+async fn put_credential(
+    State(context): State<ApiContext>,
+    Path(provider_id): Path<Uuid>,
+    Json(request): Json<CredentialRequest>,
+) -> Result<Json<anychat_core::ProviderRecord>, ApiError> {
+    providers_service(&context)?
+        .put_credential(provider_id, request.expected_version, request.secret)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_provider)
+}
+
+async fn clear_credential(
+    State(context): State<ApiContext>,
+    Path(provider_id): Path<Uuid>,
+    Json(request): Json<ExpectedVersionRequest>,
+) -> Result<Json<anychat_core::ProviderRecord>, ApiError> {
+    providers_service(&context)?
+        .clear_credential(provider_id, request.expected_version)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_provider)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExpectedExecutionRequest {
+    expected_execution_revision: i64,
+}
+
+async fn confirm_remote(
+    State(context): State<ApiContext>,
+    Path(provider_id): Path<Uuid>,
+    Json(request): Json<ExpectedExecutionRequest>,
+) -> Result<Json<anychat_core::ProviderRecord>, ApiError> {
+    providers_service(&context)?
+        .confirm_remote(provider_id, request.expected_execution_revision)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_provider)
+}
+
+async fn test_connection(
+    State(context): State<ApiContext>,
+    Path(provider_id): Path<Uuid>,
+) -> Result<Json<anychat_core::ProviderCheckResult>, ApiError> {
+    providers_service(&context)?
+        .test_connection(provider_id)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_provider)
+}
+
+async fn list_models(
+    State(context): State<ApiContext>,
+    Path(provider_id): Path<Uuid>,
+) -> Result<Json<Vec<ModelRecord>>, ApiError> {
+    providers_service(&context)?
+        .list_models(provider_id)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_provider)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CreateModelRequest {
+    expected_provider_version: i64,
+    upstream_id: String,
+    display_name: String,
+}
+
+async fn add_model(
+    State(context): State<ApiContext>,
+    Path(provider_id): Path<Uuid>,
+    Json(request): Json<CreateModelRequest>,
+) -> Result<(StatusCode, Json<ModelRecord>), ApiError> {
+    let model = providers_service(&context)?
+        .add_model(
+            provider_id,
+            request.expected_provider_version,
+            request.upstream_id,
+            request.display_name,
+        )
+        .await
+        .map_err(ApiError::from_provider)?;
+    Ok((StatusCode::CREATED, Json(model)))
+}
+
+async fn refresh_models(
+    State(context): State<ApiContext>,
+    Path(provider_id): Path<Uuid>,
+) -> Result<Json<anychat_core::CatalogRefreshResult>, ApiError> {
+    providers_service(&context)?
+        .refresh_models(provider_id)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_provider)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpdateModelRequest {
+    expected_version: i64,
+    alias: Option<String>,
+    enabled: bool,
+    chat_mode: String,
+}
+
+async fn update_model(
+    State(context): State<ApiContext>,
+    Path(model_id): Path<Uuid>,
+    Json(request): Json<UpdateModelRequest>,
+) -> Result<Json<ModelRecord>, ApiError> {
+    providers_service(&context)?
+        .update_model(
+            model_id,
+            request.expected_version,
+            request.alias,
+            request.enabled,
+            request.chat_mode,
+        )
+        .await
+        .map(Json)
+        .map_err(ApiError::from_provider)
+}
+
+async fn delete_model(
+    State(context): State<ApiContext>,
+    Path(model_id): Path<Uuid>,
+    Json(request): Json<ExpectedVersionRequest>,
+) -> Result<StatusCode, ApiError> {
+    providers_service(&context)?
+        .delete_model(model_id, request.expected_version)
+        .await
+        .map_err(ApiError::from_provider)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn test_model(
+    State(context): State<ApiContext>,
+    Path(model_id): Path<Uuid>,
+) -> Result<Json<anychat_core::ProviderCheckResult>, ApiError> {
+    providers_service(&context)?
+        .test_model(model_id)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_provider)
+}
+
+fn providers_service(context: &ApiContext) -> Result<&Arc<dyn ProviderService>, ApiError> {
+    context.providers.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "PROVIDER_SERVICE_UNAVAILABLE",
+            "The provider service is not ready.",
+        )
+    })
 }
 
 fn run_service(context: &ApiContext) -> Result<&std::sync::Arc<dyn RunService>, ApiError> {

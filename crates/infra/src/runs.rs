@@ -5,7 +5,7 @@ use std::{
 
 use anychat_core::{
     ActiveRun, ConversationSummary, ConversationTurn, RunError, RunEvent, RunEventKind, RunRequest,
-    RunService, RunSnapshot,
+    RunService, RunSnapshot, RunUsage,
 };
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
@@ -14,6 +14,9 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::providers::{
+    invoke_provider_for_run, load_run_call, prepare_run_call, revalidate_run_call,
+};
 use crate::{
     unix_time_millis, Infrastructure, RunCancellation, MAX_ACTIVE_RUNS, MAX_RUN_TEXT_BYTES,
     RUN_EVENT_CAPACITY,
@@ -77,7 +80,7 @@ impl RunService for Infrastructure {
         if owns_conversation == 0 {
             return Err(RunError::NotFound);
         }
-        let rows = sqlx::query("SELECT t.id, t.turn_no, t.user_text, t.selected_run_id, r.id, r.turn_id, r.conversation_id, r.attempt_no, r.state, r.dispatch_state, r.revision, r.body, r.error_code, r.created_at, r.started_at, r.finished_at FROM turns t LEFT JOIN runs r ON r.turn_id = t.id WHERE t.conversation_id = ? ORDER BY t.turn_no, r.attempt_no")
+        let rows = sqlx::query("SELECT t.id, t.turn_no, t.user_text, t.selected_run_id, r.id, r.turn_id, r.conversation_id, r.attempt_no, r.state, r.dispatch_state, r.revision, r.body, r.error_code, r.created_at, r.started_at, r.finished_at, r.finish_reason, r.usage_json FROM turns t LEFT JOIN runs r ON r.turn_id = t.id WHERE t.conversation_id = ? ORDER BY t.turn_no, r.attempt_no")
             .bind(conversation_id.to_string())
             .fetch_all(&self.pool)
             .await
@@ -128,6 +131,8 @@ impl RunService for Infrastructure {
                     revision: row.try_get(10).map_err(run_storage_error)?,
                     text: body.unwrap_or_default(),
                     error_code: row.try_get(12).map_err(run_storage_error)?,
+                    finish_reason: row.try_get(16).map_err(run_storage_error)?,
+                    usage: read_run_usage(&row).map_err(run_storage_error)?,
                     created_at: row.try_get(13).map_err(run_storage_error)?,
                     started_at: row.try_get(14).map_err(run_storage_error)?,
                     finished_at: row.try_get(15).map_err(run_storage_error)?,
@@ -244,6 +249,23 @@ impl RunService for Infrastructure {
             return Err(RunError::RunActive);
         }
 
+        let prepared_call = prepare_run_call(
+            transaction.connection(),
+            self.workspace_info().id,
+            request.model_id,
+            request.expected_provider_revision,
+            request.expected_model_route_revision,
+        )
+        .await
+        .map_err(map_provider_run_error)?;
+        let prepared_call_json = match &prepared_call {
+            Some(call) => serde_json::to_string(call)
+                .map_err(|error| RunError::Storage(error.to_string()))?,
+            None => "{\"schemaVersion\":1,\"providerName\":\"AnyChat 模拟 Provider\",\"modelName\":\"模拟助手\",\"upstreamModelId\":\"anychat-mock\",\"protocol\":\"mock\",\"safeTarget\":\"local://mock\",\"providerRevision\":1,\"modelRouteRevision\":1,\"adapterVersion\":1}".into(),
+        };
+        let model_id = prepared_call.as_ref().map(|call| call.model_id.clone());
+        let provider_id = prepared_call.as_ref().map(|call| call.provider_id.clone());
+
         let run_id = Uuid::new_v4();
         let turn_id = Uuid::new_v4();
         let now = unix_time_millis().map_err(|error| RunError::Storage(error.to_string()))?;
@@ -256,12 +278,15 @@ impl RunService for Infrastructure {
             .execute(transaction.connection())
             .await
             .map_err(run_storage_error)?;
-        sqlx::query("INSERT INTO runs (id, conversation_id, turn_id, attempt_no, client_request_id, request_kind, request_digest, state, dispatch_state, revision, prepared_call_json, system_prompt, input_plan_json, created_at, updated_at) VALUES (?, ?, ?, 1, ?, 'send', ?, 'queued', 'not_attempted', 0, '{\"schemaVersion\":1,\"providerName\":\"AnyChat 模拟 Provider\",\"modelName\":\"模拟助手\",\"upstreamModelId\":\"anychat-mock\",\"protocol\":\"mock\",\"safeTarget\":\"local://mock\",\"providerRevision\":1,\"modelRouteRevision\":1,\"adapterVersion\":1}', ?, '{\"schemaVersion\":1,\"policyVersion\":1,\"projectionVersion\":1,\"estimator\":\"mock\",\"inputLimitTokens\":4096,\"estimatedInputTokens\":0,\"reservedOutputTokens\":1024,\"historyTurnLimit\":0,\"omitted\":{}}', ?, ?)")
+        sqlx::query("INSERT INTO runs (id, conversation_id, turn_id, attempt_no, client_request_id, request_kind, request_digest, state, dispatch_state, revision, model_id, provider_id, prepared_call_json, system_prompt, input_plan_json, created_at, updated_at) VALUES (?, ?, ?, 1, ?, 'send', ?, 'queued', 'not_attempted', 0, ?, ?, ?, ?, '{\"schemaVersion\":1,\"policyVersion\":1,\"projectionVersion\":1,\"estimator\":\"mock\",\"inputLimitTokens\":4096,\"estimatedInputTokens\":0,\"reservedOutputTokens\":1024,\"historyTurnLimit\":0,\"omitted\":{}}', ?, ?)")
             .bind(run_id.to_string())
             .bind(conversation_id.to_string())
             .bind(turn_id.to_string())
             .bind(request.client_request_id.to_string())
             .bind(request_digest)
+            .bind(model_id)
+            .bind(provider_id)
+            .bind(prepared_call_json)
             .bind(&conversation.3)
             .bind(now)
             .bind(now)
@@ -490,13 +515,71 @@ impl Infrastructure {
             .get(&run_id)
             .cloned();
         let Some(control) = control else { return };
+        let provider_call = match load_run_call(self, run_id).await {
+            Ok(call) => call,
+            Err(_) => {
+                let _ = self
+                    .finish_run(run_id, "failed", None, Some("PREPARED_CALL_INVALID"))
+                    .await;
+                return;
+            }
+        };
+        if let Some((call, _, _)) = provider_call.as_ref() {
+            if revalidate_run_call(self, call).await.is_err() {
+                let _ = self
+                    .finish_run(
+                        run_id,
+                        "failed",
+                        None,
+                        Some("PROVIDER_CONFIGURATION_CHANGED"),
+                    )
+                    .await;
+                return;
+            }
+        }
         if self.start_run(run_id).await.is_err() {
             return;
         }
         let execution = self.run_execution_input(run_id).await;
-        let Ok(Some((input, revision))) = execution else {
+        let Ok(Some((system_prompt, input, revision))) = execution else {
             return;
         };
+        if let Some((call, _, _)) = provider_call {
+            match invoke_provider_for_run(
+                self,
+                &call,
+                &system_prompt,
+                &input,
+                &control.token,
+                revision,
+                run_id,
+            )
+            .await
+            {
+                Ok(completion) => {
+                    let _ = self
+                        .finish_run(run_id, "succeeded", Some(completion), None)
+                        .await;
+                }
+                Err("CANCELLED") if control.stopped_by_user.load(Ordering::Acquire) => {
+                    let _ = self.finish_run(run_id, "stopped", None, None).await;
+                }
+                Err("CANCELLED") => {
+                    let _ = self
+                        .finish_run(
+                            run_id,
+                            "failed",
+                            None,
+                            Some("PROVIDER_CONFIGURATION_CHANGED"),
+                        )
+                        .await;
+                }
+                Err(code) => {
+                    let _ = self.finish_run(run_id, "failed", None, Some(code)).await;
+                }
+            }
+            return;
+        }
         let response = format!(
             "这是 AnyChat 模拟助手的回复。我收到了你的问题：\n\n{}\n\n这是本地模拟生成结果，用于验证任务持久化、停止和实时观察流程。",
             input
@@ -509,7 +592,7 @@ impl Infrastructure {
                 } else {
                     "interrupted"
                 };
-                let _ = self.finish_run(run_id, state, None).await;
+                let _ = self.finish_run(run_id, state, None, None).await;
                 return;
             }
             let text_delta: String = chunk.iter().collect();
@@ -531,10 +614,10 @@ impl Infrastructure {
             } else {
                 "interrupted"
             };
-            let _ = self.finish_run(run_id, state, None).await;
+            let _ = self.finish_run(run_id, state, None, None).await;
         } else {
             let _ = self
-                .finish_run(run_id, "succeeded", Some("stop".into()))
+                .finish_run(run_id, "succeeded", Some(("stop", None)), None)
                 .await;
         }
     }
@@ -581,16 +664,16 @@ impl Infrastructure {
     async fn run_execution_input(
         &self,
         run_id: Uuid,
-    ) -> Result<Option<(String, i64)>, crate::InfrastructureError> {
-        Ok(sqlx::query_as::<_, (String, i64)>(
-            "SELECT turns.user_text, runs.revision FROM runs JOIN turns ON turns.id = runs.turn_id WHERE runs.id = ? AND runs.state = 'running'",
+    ) -> Result<Option<(String, String, i64)>, crate::InfrastructureError> {
+        Ok(sqlx::query_as::<_, (String, String, i64)>(
+            "SELECT runs.system_prompt, turns.user_text, runs.revision FROM runs JOIN turns ON turns.id = runs.turn_id WHERE runs.id = ? AND runs.state = 'running'",
         )
         .bind(run_id.to_string())
         .fetch_optional(&self.pool)
         .await?)
     }
 
-    async fn append_run_chunk(
+    pub(crate) async fn append_run_chunk(
         &self,
         run_id: Uuid,
         expected_revision: i64,
@@ -648,7 +731,8 @@ impl Infrastructure {
         &self,
         run_id: Uuid,
         terminal_state: &str,
-        finish_reason: Option<String>,
+        completion: Option<(&str, Option<RunUsage>)>,
+        error_code: Option<&str>,
     ) -> Result<RunSnapshot, RunError> {
         let mut transaction = self.begin_write().await.map_err(run_storage_error)?;
         let current = load_run_snapshot(transaction.connection(), run_id)
@@ -674,12 +758,21 @@ impl Infrastructure {
         } else {
             current.dispatch_state.as_str()
         };
-        sqlx::query("UPDATE runs SET state = ?, dispatch_state = ?, revision = ?, body = ?, finish_reason = ?, updated_at = ?, finished_at = ? WHERE id = ? AND state IN ('queued', 'running')")
+        let finish_reason = completion.as_ref().map(|(reason, _)| *reason);
+        let usage_json = completion
+            .as_ref()
+            .and_then(|(_, usage)| usage.as_ref())
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(run_storage_error)?;
+        sqlx::query("UPDATE runs SET state = ?, dispatch_state = ?, revision = ?, body = ?, finish_reason = ?, usage_json = ?, error_code = ?, updated_at = ?, finished_at = ? WHERE id = ? AND state IN ('queued', 'running')")
             .bind(terminal_state)
             .bind(dispatch_state)
             .bind(next_revision)
             .bind(&body)
             .bind(finish_reason)
+            .bind(usage_json)
+            .bind(error_code)
             .bind(now)
             .bind(now)
             .bind(run_id.to_string())
@@ -756,7 +849,7 @@ async fn load_run_snapshot(
     connection: &mut SqliteConnection,
     run_id: Uuid,
 ) -> Result<Option<RunSnapshot>, sqlx::Error> {
-    let row = sqlx::query("SELECT id, turn_id, conversation_id, attempt_no, state, dispatch_state, revision, body, error_code, created_at, started_at, finished_at FROM runs WHERE id = ?")
+    let row = sqlx::query("SELECT id, turn_id, conversation_id, attempt_no, state, dispatch_state, revision, body, error_code, created_at, started_at, finished_at, finish_reason, usage_json FROM runs WHERE id = ?")
         .bind(run_id.to_string())
         .fetch_optional(&mut *connection)
         .await?;
@@ -781,14 +874,24 @@ async fn load_run_snapshot(
         revision: row.try_get(6)?,
         text: body.unwrap_or_else(|| chunks.concat()),
         error_code: row.try_get(8)?,
+        finish_reason: row.try_get(12)?,
+        usage: read_run_usage(&row)?,
         created_at: row.try_get(9)?,
         started_at: row.try_get(10)?,
         finished_at: row.try_get(11)?,
     }))
 }
 
+fn read_run_usage(row: &sqlx::sqlite::SqliteRow) -> Result<Option<RunUsage>, sqlx::Error> {
+    row.try_get::<Option<String>, _>("usage_json")?
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|error| sqlx::Error::Decode(Box::new(error)))
+}
+
 fn request_digest(request: &RunRequest) -> String {
-    let input = format!(
+    let mut input = format!(
         "{}\0{}\0{}\0{}\0mock-v1:{}:{}",
         request.kind,
         request.text,
@@ -799,12 +902,27 @@ fn request_digest(request: &RunRequest) -> String {
         request.expected_provider_revision.unwrap_or_default(),
         request.expected_model_route_revision.unwrap_or_default()
     );
+    if let Some(model_id) = request.model_id {
+        input.push('\0');
+        input.push_str(&model_id.to_string());
+    }
     let digest = Sha256::digest(input);
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn run_storage_error(error: impl std::fmt::Display) -> RunError {
     RunError::Storage(error.to_string())
+}
+
+fn map_provider_run_error(error: anychat_core::ProviderError) -> RunError {
+    match error {
+        anychat_core::ProviderError::NotFound => RunError::ModelUnavailable,
+        anychat_core::ProviderError::VersionConflict
+        | anychat_core::ProviderError::RemoteDisabled
+        | anychat_core::ProviderError::RemoteConfirmationRequired => RunError::ProviderChanged,
+        anychat_core::ProviderError::CredentialMissing => RunError::ModelUnavailable,
+        other => RunError::Storage(other.to_string()),
+    }
 }
 
 fn is_terminal(state: &str) -> bool {
@@ -822,6 +940,7 @@ mod tests {
             expected_conversation_version: 1,
             expected_provider_revision: None,
             expected_model_route_revision: None,
+            model_id: None,
             draft_version: None,
             text: text.into(),
         }
