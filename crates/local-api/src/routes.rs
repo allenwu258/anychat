@@ -1,8 +1,10 @@
 use std::{collections::HashSet, sync::Arc};
 
 use anychat_core::{
-    provider_presets, provider_protocols, AcceptedRun, ModelRecord, ProviderError, ProviderService,
-    ProviderWrite, RunError, RunEvent, RunEventKind, RunRequest, RunService, RunSnapshot,
+    provider_presets, provider_protocols, AcceptedRun, AnswerSelection, ConversationContext,
+    ConversationContextUpdate, ModelRecord, ProviderError, ProviderService, ProviderWrite,
+    RunContext, RunError, RunEvent, RunEventKind, RunRequest, RunService, RunSnapshot,
+    SelectedAnswer,
 };
 use async_stream::stream;
 use axum::{
@@ -226,6 +228,26 @@ impl ApiError {
                 "PROVIDER_CHANGED",
                 "Provider settings changed. Refresh the model selection and retry.",
             ),
+            RunError::TurnFrozen => Self::new(
+                StatusCode::CONFLICT,
+                "TURN_FROZEN",
+                "Only the latest turn can be changed.",
+            ),
+            RunError::AnswerNotSuccessful => Self::new(
+                StatusCode::CONFLICT,
+                "ANSWER_NOT_SUCCESSFUL",
+                "Only a successful answer can be selected.",
+            ),
+            RunError::ContextTooLarge => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "CONTEXT_TOO_LARGE",
+                "系统指令和当前消息超出模型输入预算，请缩短内容或选择更大上下文的模型。",
+            ),
+            RunError::OutputBudgetInvalid => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "INVALID_INPUT",
+                "输出 token 上限超出当前模型的可用范围。",
+            ),
         }
     }
 
@@ -356,6 +378,16 @@ pub fn routes(context: ApiContext) -> Router {
             post(accept_run).get(get_run_by_request),
         )
         .route("/api/v1/runs/{run_id}", get(get_run))
+        .route("/api/v1/runs/{run_id}/context", get(get_run_context))
+        .route("/api/v1/turns/{turn_id}/runs", get(list_turn_runs))
+        .route(
+            "/api/v1/turns/{turn_id}/selection",
+            axum::routing::patch(select_answer),
+        )
+        .route(
+            "/api/v1/conversations/{conversation_id}/context",
+            get(get_conversation_context).patch(update_conversation_context),
+        )
         .route("/api/v1/runs/{run_id}/stop", post(stop_run))
         .route("/api/v1/runs/{run_id}/events", get(run_events))
         .with_state(context)
@@ -836,6 +868,63 @@ async fn list_turns(
 ) -> Result<Json<Vec<anychat_core::ConversationTurn>>, ApiError> {
     run_service(&context)?
         .list_turns(conversation_id)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_run)
+}
+
+async fn list_turn_runs(
+    State(context): State<ApiContext>,
+    Path(turn_id): Path<Uuid>,
+) -> Result<Json<Vec<RunSnapshot>>, ApiError> {
+    run_service(&context)?
+        .list_turn_runs(turn_id)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_run)
+}
+
+async fn select_answer(
+    State(context): State<ApiContext>,
+    Path(turn_id): Path<Uuid>,
+    Json(request): Json<AnswerSelection>,
+) -> Result<Json<SelectedAnswer>, ApiError> {
+    run_service(&context)?
+        .select_answer(turn_id, request)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_run)
+}
+
+async fn get_run_context(
+    State(context): State<ApiContext>,
+    Path(run_id): Path<Uuid>,
+) -> Result<Json<RunContext>, ApiError> {
+    run_service(&context)?
+        .get_run_context(run_id)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_run)
+}
+
+async fn get_conversation_context(
+    State(context): State<ApiContext>,
+    Path(conversation_id): Path<Uuid>,
+) -> Result<Json<ConversationContext>, ApiError> {
+    run_service(&context)?
+        .get_conversation_context(conversation_id)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_run)
+}
+
+async fn update_conversation_context(
+    State(context): State<ApiContext>,
+    Path(conversation_id): Path<Uuid>,
+    Json(update): Json<ConversationContextUpdate>,
+) -> Result<Json<ConversationContext>, ApiError> {
+    run_service(&context)?
+        .update_conversation_context(conversation_id, update)
         .await
         .map(Json)
         .map_err(ApiError::from_run)
@@ -1353,6 +1442,15 @@ mod tests {
             "/api/v1/conversations/123/runs"
         ));
         assert!(lan_route_allowed(&Method::GET, "/api/v1/runs/123/events"));
+        assert!(lan_route_allowed(
+            &Method::PATCH,
+            "/api/v1/turns/123/selection"
+        ));
+        assert!(!lan_route_allowed(&Method::GET, "/api/v1/runs/123/context"));
+        assert!(!lan_route_allowed(
+            &Method::PATCH,
+            "/api/v1/conversations/123/context"
+        ));
         assert!(!lan_route_allowed(&Method::GET, "/api/v1/settings"));
         assert!(!lan_route_allowed(&Method::POST, "/api/v1/providers"));
         assert!(!lan_route_allowed(

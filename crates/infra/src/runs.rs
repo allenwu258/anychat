@@ -4,8 +4,10 @@ use std::{
 };
 
 use anychat_core::{
-    ActiveRun, ConversationSummary, ConversationTurn, RunError, RunEvent, RunEventKind, RunRequest,
-    RunService, RunSnapshot, RunUsage,
+    plan_context, ActiveRun, AnswerSelection, ContextCandidate, ContextHistory, ContextItem,
+    ContextPlan, ConversationContext, ConversationContextUpdate, ConversationSummary,
+    ConversationTurn, GenerationParams, RunContext, RunError, RunEvent, RunEventKind, RunRequest,
+    RunService, RunSnapshot, RunUsage, SelectedAnswer,
 };
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
@@ -14,8 +16,9 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::provider_transport::{ChatInput, ProviderCall};
 use crate::providers::{
-    invoke_provider_for_run, load_run_call, prepare_run_call, revalidate_run_call,
+    invoke_provider_for_run, prepare_provider_request, prepare_run_call, revalidate_run_call,
 };
 use crate::{
     unix_time_millis, Infrastructure, RunCancellation, MAX_ACTIVE_RUNS, MAX_RUN_TEXT_BYTES,
@@ -141,6 +144,191 @@ impl RunService for Infrastructure {
         Ok(turns)
     }
 
+    async fn list_turn_runs(&self, turn_id: Uuid) -> Result<Vec<RunSnapshot>, RunError> {
+        let mut read = self.pool.begin().await.map_err(run_storage_error)?;
+        let exists = sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM turns t JOIN conversations c ON c.id = t.conversation_id WHERE t.id = ? AND c.workspace_id = ? AND c.archived_at IS NULL)")
+            .bind(turn_id.to_string()).bind(self.workspace_info().id.to_string())
+            .fetch_one(&mut *read).await.map_err(run_storage_error)?;
+        if !exists {
+            return Err(RunError::NotFound);
+        }
+        let ids = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM runs WHERE turn_id = ? ORDER BY attempt_no",
+        )
+        .bind(turn_id.to_string())
+        .fetch_all(&mut *read)
+        .await
+        .map_err(run_storage_error)?;
+        let mut runs = Vec::with_capacity(ids.len());
+        for id in ids {
+            let snapshot =
+                load_run_snapshot(&mut read, Uuid::parse_str(&id).map_err(run_storage_error)?)
+                    .await
+                    .map_err(run_storage_error)?
+                    .ok_or(RunError::NotFound)?;
+            runs.push(snapshot);
+        }
+        read.commit().await.map_err(run_storage_error)?;
+        Ok(runs)
+    }
+
+    async fn select_answer(
+        &self,
+        turn_id: Uuid,
+        request: AnswerSelection,
+    ) -> Result<SelectedAnswer, RunError> {
+        let mut write = self.begin_write().await.map_err(run_storage_error)?;
+        let row = sqlx::query("SELECT t.conversation_id, t.turn_no, t.selected_run_id, c.next_turn_no, c.version, r.state, EXISTS(SELECT 1 FROM runs ar WHERE ar.conversation_id = c.id AND ar.state IN ('queued','running')) AS active FROM turns t JOIN conversations c ON c.id = t.conversation_id LEFT JOIN runs r ON r.turn_id = t.id AND r.id = ? WHERE t.id = ? AND c.workspace_id = ? AND c.archived_at IS NULL")
+            .bind(request.selected_run_id.to_string()).bind(turn_id.to_string()).bind(self.workspace_info().id.to_string())
+            .fetch_optional(write.connection()).await.map_err(run_storage_error)?.ok_or(RunError::NotFound)?;
+        let mut version: i64 = row.try_get("version").map_err(run_storage_error)?;
+        if version != request.expected_conversation_version {
+            return Err(RunError::VersionConflict);
+        }
+        let turn_no: i64 = row.try_get("turn_no").map_err(run_storage_error)?;
+        let next_turn_no: i64 = row.try_get("next_turn_no").map_err(run_storage_error)?;
+        if turn_no != next_turn_no - 1 {
+            return Err(RunError::TurnFrozen);
+        }
+        if row
+            .try_get::<bool, _>("active")
+            .map_err(run_storage_error)?
+        {
+            return Err(RunError::RunActive);
+        }
+        match row
+            .try_get::<Option<&str>, _>("state")
+            .map_err(run_storage_error)?
+        {
+            Some("succeeded") => {}
+            Some(_) => return Err(RunError::AnswerNotSuccessful),
+            None => return Err(RunError::NotFound),
+        }
+        let selected = request.selected_run_id.to_string();
+        if row
+            .try_get::<Option<&str>, _>("selected_run_id")
+            .map_err(run_storage_error)?
+            != Some(&selected)
+        {
+            sqlx::query("UPDATE turns SET selected_run_id = ? WHERE id = ?")
+                .bind(&selected)
+                .bind(turn_id.to_string())
+                .execute(write.connection())
+                .await
+                .map_err(run_storage_error)?;
+            let conversation_id: String =
+                row.try_get("conversation_id").map_err(run_storage_error)?;
+            let now = unix_time_millis().map_err(run_storage_error)?;
+            sqlx::query(
+                "UPDATE conversations SET version = version + 1, updated_at = ? WHERE id = ?",
+            )
+            .bind(now)
+            .bind(conversation_id)
+            .execute(write.connection())
+            .await
+            .map_err(run_storage_error)?;
+            bump_data_version(write.connection()).await?;
+            version += 1;
+        }
+        write.commit().await.map_err(run_storage_error)?;
+        Ok(SelectedAnswer {
+            turn_id,
+            selected_run_id: request.selected_run_id,
+            conversation_version: version,
+        })
+    }
+
+    async fn get_run_context(&self, run_id: Uuid) -> Result<RunContext, RunError> {
+        let mut read = self.pool.begin().await.map_err(run_storage_error)?;
+        let row = sqlx::query("SELECT r.turn_id, r.system_prompt, r.input_plan_json, r.dispatch_state, r.usage_json FROM runs r JOIN conversations c ON c.id = r.conversation_id WHERE r.id = ? AND c.workspace_id = ?")
+            .bind(run_id.to_string()).bind(self.workspace_info().id.to_string())
+            .fetch_optional(&mut *read).await.map_err(run_storage_error)?.ok_or(RunError::NotFound)?;
+        let plan = decode_plan(row.try_get("input_plan_json").map_err(run_storage_error)?)?;
+        let rows = sqlx::query_as::<_, (i64, String, String)>("SELECT position, source_turn_id, source_run_id FROM run_context_items WHERE run_id = ? ORDER BY position")
+            .bind(run_id.to_string()).fetch_all(&mut *read).await.map_err(run_storage_error)?;
+        let items = rows
+            .into_iter()
+            .map(|(position, turn, answer)| {
+                Ok(ContextItem {
+                    position: position as usize,
+                    source_turn_id: Uuid::parse_str(&turn).map_err(run_storage_error)?,
+                    source_run_id: Uuid::parse_str(&answer).map_err(run_storage_error)?,
+                })
+            })
+            .collect::<Result<Vec<_>, RunError>>()?;
+        read.commit().await.map_err(run_storage_error)?;
+        Ok(RunContext {
+            run_id,
+            current_turn_id: Uuid::parse_str(row.try_get("turn_id").map_err(run_storage_error)?)
+                .map_err(run_storage_error)?,
+            system_prompt: row.try_get("system_prompt").map_err(run_storage_error)?,
+            dispatch_state: row.try_get("dispatch_state").map_err(run_storage_error)?,
+            usage: read_run_usage(&row).map_err(run_storage_error)?,
+            legacy: plan.is_none(),
+            items,
+            plan,
+        })
+    }
+
+    async fn get_conversation_context(&self, id: Uuid) -> Result<ConversationContext, RunError> {
+        let mut read = self.pool.acquire().await.map_err(run_storage_error)?;
+        Ok(
+            conversation_context(&mut read, self.workspace_info().id, id)
+                .await?
+                .context,
+        )
+    }
+
+    async fn update_conversation_context(
+        &self,
+        id: Uuid,
+        update: ConversationContextUpdate,
+    ) -> Result<ConversationContext, RunError> {
+        if update.expected_version < 1
+            || update.history_turn_limit.is_some_and(|limit| limit > 256)
+            || update
+                .system_prompt
+                .as_ref()
+                .is_some_and(|prompt| prompt.len() > MAX_RUN_TEXT_BYTES || prompt.contains('\0'))
+            || update
+                .params
+                .and_then(|params| params.max_output_tokens)
+                .is_some_and(|tokens| !(1..=65536).contains(&tokens))
+        {
+            return Err(RunError::InvalidRequest);
+        }
+        let mut write = self.begin_write().await.map_err(run_storage_error)?;
+        let mut context = conversation_context(write.connection(), self.workspace_info().id, id)
+            .await?
+            .context;
+        if context.version != update.expected_version {
+            return Err(RunError::VersionConflict);
+        }
+        let system_prompt = update
+            .system_prompt
+            .unwrap_or_else(|| context.system_prompt.clone());
+        let history_turn_limit = update
+            .history_turn_limit
+            .unwrap_or(context.history_turn_limit);
+        let params = update.params.unwrap_or(context.params);
+        if system_prompt != context.system_prompt
+            || history_turn_limit != context.history_turn_limit
+            || params != context.params
+        {
+            sqlx::query("UPDATE conversations SET system_prompt = ?, history_turn_limit = ?, params_json = ?, version = version + 1, updated_at = ? WHERE id = ?")
+                .bind(&system_prompt).bind(history_turn_limit).bind(serde_json::to_string(&params).map_err(run_storage_error)?)
+                .bind(unix_time_millis().map_err(run_storage_error)?).bind(id.to_string())
+                .execute(write.connection()).await.map_err(run_storage_error)?;
+            bump_data_version(write.connection()).await?;
+            context.version += 1;
+            context.system_prompt = system_prompt;
+            context.history_turn_limit = history_turn_limit;
+            context.params = params;
+        }
+        write.commit().await.map_err(run_storage_error)?;
+        Ok(context)
+    }
+
     async fn create_conversation(&self) -> Result<ConversationSummary, RunError> {
         let id = Uuid::new_v4();
         let now = unix_time_millis().map_err(|error| RunError::Storage(error.to_string()))?;
@@ -180,10 +368,7 @@ impl RunService for Infrastructure {
         conversation_id: Uuid,
         request: RunRequest,
     ) -> Result<RunSnapshot, RunError> {
-        if request.text.trim().is_empty()
-            || request.text.len() > MAX_RUN_TEXT_BYTES
-            || request.kind != "send"
-            || request.expected_conversation_version < 1
+        if request.expected_conversation_version < 1
             || request
                 .expected_provider_revision
                 .is_some_and(|version| version < 0)
@@ -194,39 +379,93 @@ impl RunService for Infrastructure {
         {
             return Err(RunError::InvalidRequest);
         }
-        let request_digest = request_digest(&request);
-        let mut transaction = self.begin_write().await.map_err(run_storage_error)?;
-        let prior = sqlx::query_as::<_, (String, String)>(
-            "SELECT id, request_digest FROM runs WHERE conversation_id = ? AND client_request_id = ?",
-        )
-        .bind(conversation_id.to_string())
-        .bind(request.client_request_id.to_string())
-        .fetch_optional(transaction.connection())
-        .await
-        .map_err(run_storage_error)?;
-        if let Some((run_id, prior_digest)) = prior {
-            transaction.commit().await.map_err(run_storage_error)?;
-            if prior_digest != request_digest {
-                return Err(RunError::IdempotencyConflict);
+        let is_send = match (
+            request.kind.as_str(),
+            request.turn_id,
+            request.text.as_deref(),
+        ) {
+            ("send", None, Some(text))
+                if !text.trim().is_empty()
+                    && text.len() <= MAX_RUN_TEXT_BYTES
+                    && !text.contains('\0') =>
+            {
+                true
             }
-            let run_id =
-                Uuid::parse_str(&run_id).map_err(|error| RunError::Storage(error.to_string()))?;
+            ("regenerate", Some(_), None) if request.draft_version.is_none() => false,
+            _ => return Err(RunError::InvalidRequest),
+        };
+        let request_digest = request_digest(&request);
+        let mut read = self.pool.begin().await.map_err(run_storage_error)?;
+        if let Some(run_id) =
+            prior_run(&mut read, conversation_id, &request, &request_digest).await?
+        {
+            read.commit().await.map_err(run_storage_error)?;
             return self.get_run(run_id).await;
         }
-
-        let conversation = sqlx::query_as::<_, (i64, i64, Option<i64>, String, String)>(
-            "SELECT version, next_turn_no, archived_at, system_prompt, title_source FROM conversations WHERE id = ? AND workspace_id = ?",
-        )
-        .bind(conversation_id.to_string())
-        .bind(self.workspace_info().id.to_string())
-        .fetch_optional(transaction.connection())
-        .await
-        .map_err(run_storage_error)?
-        .ok_or(RunError::NotFound)?;
-        if conversation.2.is_some() {
-            return Err(RunError::NotFound);
+        let workspace = self.workspace_info().id;
+        let conversation = conversation_context(&mut read, workspace, conversation_id).await?;
+        let version = request.expected_conversation_version;
+        if conversation.context.version != version {
+            return Err(RunError::VersionConflict);
         }
-        if conversation.0 != request.expected_conversation_version {
+        let (turn_id, turn_no, input, attempt_no) = if let Some(text) = &request.text {
+            (Uuid::new_v4(), conversation.next_turn_no, text.clone(), 1)
+        } else {
+            let turn_id = request.turn_id.ok_or(RunError::InvalidRequest)?;
+            let (turn_no, input, last_attempt) = sqlx::query_as::<_, (i64, String, i64)>("SELECT t.turn_no, t.user_text, COALESCE((SELECT MAX(r.attempt_no) FROM runs r WHERE r.turn_id = t.id), 0) FROM turns t WHERE t.id = ? AND t.conversation_id = ?")
+                .bind(turn_id.to_string()).bind(conversation_id.to_string())
+                .fetch_optional(&mut *read).await.map_err(run_storage_error)?.ok_or(RunError::NotFound)?;
+            if turn_no != conversation.next_turn_no - 1 {
+                return Err(RunError::TurnFrozen);
+            }
+            (turn_id, turn_no, input, last_attempt + 1)
+        };
+        let prepared_call = prepare_run_call(
+            &mut read,
+            workspace,
+            request.model_id,
+            request.expected_provider_revision,
+            request.expected_model_route_revision,
+        )
+        .await
+        .map_err(map_provider_run_error)?;
+        let history = load_context_history(
+            &mut read,
+            conversation_id,
+            turn_no,
+            conversation.context.history_turn_limit,
+        )
+        .await?;
+        read.commit().await.map_err(run_storage_error)?;
+        let limits = prepared_call
+            .as_ref()
+            .map(|call| call.token_limits)
+            .unwrap_or_default();
+        let system_prompt = &conversation.context.system_prompt;
+        let (plan, items) = plan_context(
+            system_prompt,
+            &input,
+            &history,
+            limits,
+            conversation.context.params,
+        )?;
+        let plan_json = serde_json::to_string(&plan).map_err(run_storage_error)?;
+
+        let mut transaction = self.begin_write().await.map_err(run_storage_error)?;
+        if let Some(run_id) = prior_run(
+            transaction.connection(),
+            conversation_id,
+            &request,
+            &request_digest,
+        )
+        .await?
+        {
+            transaction.commit().await.map_err(run_storage_error)?;
+            return self.get_run(run_id).await;
+        }
+        let current =
+            conversation_context(transaction.connection(), workspace, conversation_id).await?;
+        if current.context.version != version {
             return Err(RunError::VersionConflict);
         }
         let active_count = sqlx::query_scalar::<_, i64>(
@@ -249,15 +488,14 @@ impl RunService for Infrastructure {
             return Err(RunError::RunActive);
         }
 
-        let prepared_call = prepare_run_call(
-            transaction.connection(),
-            self.workspace_info().id,
-            request.model_id,
-            request.expected_provider_revision,
-            request.expected_model_route_revision,
-        )
-        .await
-        .map_err(map_provider_run_error)?;
+        if let Some(call) = &prepared_call {
+            revalidate_run_call(transaction.connection(), call)
+                .await
+                .map_err(|error| match error {
+                    anychat_core::ProviderError::NotFound => RunError::ProviderChanged,
+                    other => map_provider_run_error(other),
+                })?;
+        }
         let prepared_call_json = match &prepared_call {
             Some(call) => serde_json::to_string(call)
                 .map_err(|error| RunError::Storage(error.to_string()))?,
@@ -267,41 +505,41 @@ impl RunService for Infrastructure {
         let provider_id = prepared_call.as_ref().map(|call| call.provider_id.clone());
 
         let run_id = Uuid::new_v4();
-        let turn_id = Uuid::new_v4();
         let now = unix_time_millis().map_err(|error| RunError::Storage(error.to_string()))?;
-        sqlx::query("INSERT INTO turns (id, conversation_id, turn_no, user_text, created_at) VALUES (?, ?, ?, ?, ?)")
-            .bind(turn_id.to_string())
-            .bind(conversation_id.to_string())
-            .bind(conversation.1)
-            .bind(&request.text)
-            .bind(now)
-            .execute(transaction.connection())
-            .await
-            .map_err(run_storage_error)?;
-        sqlx::query("INSERT INTO runs (id, conversation_id, turn_id, attempt_no, client_request_id, request_kind, request_digest, state, dispatch_state, revision, model_id, provider_id, prepared_call_json, system_prompt, input_plan_json, created_at, updated_at) VALUES (?, ?, ?, 1, ?, 'send', ?, 'queued', 'not_attempted', 0, ?, ?, ?, ?, '{\"schemaVersion\":1,\"policyVersion\":1,\"projectionVersion\":1,\"estimator\":\"mock\",\"inputLimitTokens\":4096,\"estimatedInputTokens\":0,\"reservedOutputTokens\":1024,\"historyTurnLimit\":0,\"omitted\":{}}', ?, ?)")
+        if is_send {
+            sqlx::query("INSERT INTO turns (id, conversation_id, turn_no, user_text, created_at) VALUES (?, ?, ?, ?, ?)")
+                .bind(turn_id.to_string()).bind(conversation_id.to_string()).bind(turn_no).bind(&input).bind(now)
+                .execute(transaction.connection()).await.map_err(run_storage_error)?;
+            sqlx::query("INSERT INTO search_documents (conversation_id, turn_id, kind, normalized_text, activity_at) VALUES (?, ?, 'user', ?, ?)")
+                .bind(conversation_id.to_string()).bind(turn_id.to_string()).bind(input.to_lowercase()).bind(now)
+                .execute(transaction.connection()).await.map_err(run_storage_error)?;
+        }
+        sqlx::query("INSERT INTO runs (id, conversation_id, turn_id, attempt_no, client_request_id, request_kind, request_digest, model_id, provider_id, prepared_call_json, system_prompt, input_plan_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
             .bind(run_id.to_string())
             .bind(conversation_id.to_string())
             .bind(turn_id.to_string())
+            .bind(attempt_no)
             .bind(request.client_request_id.to_string())
+            .bind(&request.kind)
             .bind(request_digest)
             .bind(model_id)
             .bind(provider_id)
             .bind(prepared_call_json)
-            .bind(&conversation.3)
+            .bind(system_prompt)
+            .bind(plan_json)
             .bind(now)
             .bind(now)
             .execute(transaction.connection())
             .await
             .map_err(run_storage_error)?;
-        sqlx::query("INSERT INTO search_documents (conversation_id, turn_id, kind, normalized_text, activity_at) VALUES (?, ?, 'user', ?, ?)")
-            .bind(conversation_id.to_string())
-            .bind(turn_id.to_string())
-            .bind(request.text.to_lowercase())
-            .bind(now)
-            .execute(transaction.connection())
-            .await
-            .map_err(run_storage_error)?;
-        sqlx::query("UPDATE conversations SET next_turn_no = next_turn_no + 1, version = version + 1, updated_at = ?, last_activity_at = ? WHERE id = ? AND version = ?")
+        for item in items {
+            sqlx::query("INSERT INTO run_context_items (conversation_id, run_id, position, source_turn_id, source_run_id) VALUES (?, ?, ?, ?, ?)")
+                .bind(conversation_id.to_string()).bind(run_id.to_string()).bind(item.position as i64)
+                .bind(item.source_turn_id.to_string()).bind(item.source_run_id.to_string())
+                .execute(transaction.connection()).await.map_err(run_storage_error)?;
+        }
+        sqlx::query("UPDATE conversations SET next_turn_no = next_turn_no + ?, version = version + 1, updated_at = ?, last_activity_at = ? WHERE id = ? AND version = ?")
+            .bind(i64::from(is_send))
             .bind(now)
             .bind(now)
             .bind(conversation_id.to_string())
@@ -309,8 +547,8 @@ impl RunService for Infrastructure {
             .execute(transaction.connection())
             .await
             .map_err(run_storage_error)?;
-        if conversation.4 == "placeholder" {
-            let title = request.text.trim().chars().take(72).collect::<String>();
+        if is_send && current.title_source == "placeholder" {
+            let title = input.trim().chars().take(72).collect::<String>();
             sqlx::query("UPDATE conversations SET title = ?, title_source = 'first_message' WHERE id = ? AND title_source = 'placeholder'")
                 .bind(&title)
                 .bind(conversation_id.to_string())
@@ -326,7 +564,8 @@ impl RunService for Infrastructure {
                 .map_err(run_storage_error)?;
         }
         if let Some(draft_version) = request.draft_version {
-            sqlx::query("DELETE FROM drafts WHERE conversation_id = ? AND version = ?")
+            sqlx::query("UPDATE drafts SET body = '', version = version + 1, updated_at = ? WHERE conversation_id = ? AND version = ?")
+                .bind(now)
                 .bind(conversation_id.to_string())
                 .bind(draft_version)
                 .execute(transaction.connection())
@@ -346,6 +585,7 @@ impl RunService for Infrastructure {
                 RunCancellation {
                     token: CancellationToken::new(),
                     stopped_by_user: std::sync::Arc::new(AtomicBool::new(false)),
+                    provider_changed: std::sync::Arc::new(AtomicBool::new(false)),
                 },
             );
         if let Err(error) = transaction.commit().await {
@@ -515,41 +755,56 @@ impl Infrastructure {
             .get(&run_id)
             .cloned();
         let Some(control) = control else { return };
-        let provider_call = match load_run_call(self, run_id).await {
-            Ok(call) => call,
+        let (provider_call, input) = match self.run_execution_input(run_id).await {
+            Ok(Some(input)) => input,
+            Ok(None) => return,
             Err(_) => {
                 let _ = self
-                    .finish_run(run_id, "failed", None, Some("PREPARED_CALL_INVALID"))
+                    .finish_run(run_id, "failed", None, Some("PREPARED_CONTEXT_INVALID"))
                     .await;
                 return;
             }
         };
-        if let Some((call, _, _)) = provider_call.as_ref() {
-            if revalidate_run_call(self, call).await.is_err() {
-                let _ = self
-                    .finish_run(
-                        run_id,
-                        "failed",
-                        None,
-                        Some("PROVIDER_CONFIGURATION_CHANGED"),
-                    )
-                    .await;
+        let request = if let Some(call) = &provider_call {
+            match prepare_provider_request(self, call, &input, &control.token).await {
+                Ok(request) => Some(request),
+                Err("CANCELLED") => {
+                    self.finish_cancelled_run(run_id, &control).await;
+                    return;
+                }
+                Err(code) => {
+                    let _ = self.finish_run(run_id, "failed", None, Some(code)).await;
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let revision = match self
+            .start_run(run_id, provider_call.as_ref(), &control.token)
+            .await
+        {
+            Ok(Some(revision)) => revision,
+            Ok(None) if control.token.is_cancelled() => {
+                self.finish_cancelled_run(run_id, &control).await;
                 return;
             }
-        }
-        if self.start_run(run_id).await.is_err() {
-            return;
-        }
-        let execution = self.run_execution_input(run_id).await;
-        let Ok(Some((system_prompt, input, revision))) = execution else {
-            return;
+            Ok(None) => return,
+            Err(error) => {
+                let code = if matches!(error, RunError::ProviderChanged) {
+                    "PROVIDER_CONFIGURATION_CHANGED"
+                } else {
+                    "RUN_START_FAILED"
+                };
+                let _ = self.finish_run(run_id, "failed", None, Some(code)).await;
+                return;
+            }
         };
-        if let Some((call, _, _)) = provider_call {
+        if let Some((call, request)) = provider_call.zip(request) {
             match invoke_provider_for_run(
                 self,
-                &call,
-                &system_prompt,
-                &input,
+                &call.protocol,
+                request,
                 &control.token,
                 revision,
                 run_id,
@@ -561,18 +816,8 @@ impl Infrastructure {
                         .finish_run(run_id, "succeeded", Some(completion), None)
                         .await;
                 }
-                Err("CANCELLED") if control.stopped_by_user.load(Ordering::Acquire) => {
-                    let _ = self.finish_run(run_id, "stopped", None, None).await;
-                }
                 Err("CANCELLED") => {
-                    let _ = self
-                        .finish_run(
-                            run_id,
-                            "failed",
-                            None,
-                            Some("PROVIDER_CONFIGURATION_CHANGED"),
-                        )
-                        .await;
+                    self.finish_cancelled_run(run_id, &control).await;
                 }
                 Err(code) => {
                     let _ = self.finish_run(run_id, "failed", None, Some(code)).await;
@@ -582,17 +827,12 @@ impl Infrastructure {
         }
         let response = format!(
             "这是 AnyChat 模拟助手的回复。我收到了你的问题：\n\n{}\n\n这是本地模拟生成结果，用于验证任务持久化、停止和实时观察流程。",
-            input
+            input.current_user
         );
         let mut current_revision = revision;
         for chunk in response.chars().collect::<Vec<_>>().chunks(12) {
             if control.token.is_cancelled() {
-                let state = if control.stopped_by_user.load(Ordering::Acquire) {
-                    "stopped"
-                } else {
-                    "interrupted"
-                };
-                let _ = self.finish_run(run_id, state, None, None).await;
+                self.finish_cancelled_run(run_id, &control).await;
                 return;
             }
             let text_delta: String = chunk.iter().collect();
@@ -609,12 +849,7 @@ impl Infrastructure {
             }
         }
         if control.token.is_cancelled() {
-            let state = if control.stopped_by_user.load(Ordering::Acquire) {
-                "stopped"
-            } else {
-                "interrupted"
-            };
-            let _ = self.finish_run(run_id, state, None, None).await;
+            self.finish_cancelled_run(run_id, &control).await;
         } else {
             let _ = self
                 .finish_run(run_id, "succeeded", Some(("stop", None)), None)
@@ -622,7 +857,23 @@ impl Infrastructure {
         }
     }
 
-    async fn start_run(&self, run_id: Uuid) -> Result<(), RunError> {
+    async fn finish_cancelled_run(&self, run_id: Uuid, control: &RunCancellation) {
+        let (state, code) = if control.stopped_by_user.load(Ordering::Acquire) {
+            ("stopped", None)
+        } else if control.provider_changed.load(Ordering::Acquire) {
+            ("failed", Some("PROVIDER_CONFIGURATION_CHANGED"))
+        } else {
+            ("interrupted", None)
+        };
+        let _ = self.finish_run(run_id, state, None, code).await;
+    }
+
+    async fn start_run(
+        &self,
+        run_id: Uuid,
+        call: Option<&ProviderCall>,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<i64>, RunError> {
         let mut transaction = self.begin_write().await.map_err(run_storage_error)?;
         let Some((state, revision)) =
             sqlx::query_as::<_, (String, i64)>("SELECT state, revision FROM runs WHERE id = ?")
@@ -633,9 +884,13 @@ impl Infrastructure {
         else {
             return Err(RunError::NotFound);
         };
-        if state != "queued" {
-            transaction.commit().await.map_err(run_storage_error)?;
-            return Ok(());
+        if state != "queued" || cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        if let Some(call) = call {
+            revalidate_run_call(transaction.connection(), call)
+                .await
+                .map_err(|_| RunError::ProviderChanged)?;
         }
         let next_revision = revision + 1;
         let now = unix_time_millis().map_err(|error| RunError::Storage(error.to_string()))?;
@@ -658,19 +913,68 @@ impl Infrastructure {
                 dispatch_state: "attempted".into(),
             },
         });
-        Ok(())
+        Ok(Some(next_revision))
+    }
+
+    pub(crate) async fn observe_provider_response(
+        &self,
+        run_id: Uuid,
+        revision: i64,
+    ) -> Result<Option<i64>, RunError> {
+        let mut transaction = self.begin_write().await.map_err(run_storage_error)?;
+        let now = unix_time_millis().map_err(run_storage_error)?;
+        let result = sqlx::query("UPDATE runs SET dispatch_state = 'response_observed', revision = revision + 1, updated_at = ? WHERE id = ? AND state = 'running' AND dispatch_state = 'attempted' AND revision = ?")
+            .bind(now).bind(run_id.to_string()).bind(revision)
+            .execute(transaction.connection()).await.map_err(run_storage_error)?;
+        transaction.commit().await.map_err(run_storage_error)?;
+        if result.rows_affected() == 0 {
+            return Ok(None);
+        }
+        self.publish_run_event(RunEvent {
+            epoch: self.workspace_info().epoch,
+            run_id,
+            base_revision: revision,
+            revision: revision + 1,
+            kind: RunEventKind::State {
+                state: "running".into(),
+                dispatch_state: "response_observed".into(),
+            },
+        });
+        Ok(Some(revision + 1))
     }
 
     async fn run_execution_input(
         &self,
         run_id: Uuid,
-    ) -> Result<Option<(String, String, i64)>, crate::InfrastructureError> {
-        Ok(sqlx::query_as::<_, (String, String, i64)>(
-            "SELECT runs.system_prompt, turns.user_text, runs.revision FROM runs JOIN turns ON turns.id = runs.turn_id WHERE runs.id = ? AND runs.state = 'running'",
-        )
-        .bind(run_id.to_string())
-        .fetch_optional(&self.pool)
-        .await?)
+    ) -> Result<Option<(Option<ProviderCall>, ChatInput)>, RunError> {
+        let mut read = self.pool.begin().await.map_err(run_storage_error)?;
+        let Some(row) = sqlx::query("SELECT r.system_prompt, r.input_plan_json, r.prepared_call_json, r.provider_id, t.user_text FROM runs r JOIN turns t ON t.id = r.turn_id WHERE r.id = ? AND r.state = 'queued'")
+            .bind(run_id.to_string()).fetch_optional(&mut *read).await.map_err(run_storage_error)?
+        else { return Ok(None); };
+        let plan = decode_plan(row.try_get("input_plan_json").map_err(run_storage_error)?)?;
+        let call = row
+            .try_get::<Option<&str>, _>("provider_id")
+            .map_err(run_storage_error)?
+            .map(|_| row.try_get::<&str, _>("prepared_call_json"))
+            .transpose()
+            .map_err(run_storage_error)?
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(run_storage_error)?;
+        let history = sqlx::query_as::<_, (String, String)>("SELECT t.user_text, r.body FROM run_context_items i JOIN turns t ON t.id = i.source_turn_id AND t.conversation_id = i.conversation_id JOIN runs r ON r.id = i.source_run_id AND r.turn_id = t.id WHERE i.run_id = ? ORDER BY i.position")
+            .bind(run_id.to_string()).fetch_all(&mut *read).await.map_err(run_storage_error)?;
+        read.commit().await.map_err(run_storage_error)?;
+        Ok(Some((
+            call,
+            ChatInput {
+                system_prompt: row.try_get("system_prompt").map_err(run_storage_error)?,
+                current_user: row.try_get("user_text").map_err(run_storage_error)?,
+                history,
+                max_output_tokens: plan.map_or(anychat_core::DEFAULT_OUTPUT_TOKENS, |plan| {
+                    plan.budget.reserved_output_tokens
+                }),
+            },
+        )))
     }
 
     pub(crate) async fn append_run_chunk(
@@ -890,11 +1194,118 @@ fn read_run_usage(row: &sqlx::sqlite::SqliteRow) -> Result<Option<RunUsage>, sql
         .map_err(|error| sqlx::Error::Decode(Box::new(error)))
 }
 
+struct StoredConversationContext {
+    context: ConversationContext,
+    next_turn_no: i64,
+    title_source: String,
+}
+
+async fn conversation_context(
+    connection: &mut SqliteConnection,
+    workspace: Uuid,
+    id: Uuid,
+) -> Result<StoredConversationContext, RunError> {
+    let row = sqlx::query("SELECT version, next_turn_no, title_source, system_prompt, params_json, history_turn_limit FROM conversations WHERE id = ? AND workspace_id = ? AND archived_at IS NULL")
+        .bind(id.to_string()).bind(workspace.to_string()).fetch_optional(connection)
+        .await.map_err(run_storage_error)?.ok_or(RunError::NotFound)?;
+    Ok(StoredConversationContext {
+        next_turn_no: row.try_get("next_turn_no").map_err(run_storage_error)?,
+        title_source: row.try_get("title_source").map_err(run_storage_error)?,
+        context: ConversationContext {
+            id,
+            version: row.try_get("version").map_err(run_storage_error)?,
+            system_prompt: row.try_get("system_prompt").map_err(run_storage_error)?,
+            history_turn_limit: row
+                .try_get("history_turn_limit")
+                .map_err(run_storage_error)?,
+            params: serde_json::from_str::<GenerationParams>(
+                row.try_get("params_json").map_err(run_storage_error)?,
+            )
+            .map_err(run_storage_error)?,
+        },
+    })
+}
+
+async fn load_context_history(
+    connection: &mut SqliteConnection,
+    conversation: Uuid,
+    turn_no: i64,
+    limit: u32,
+) -> Result<ContextHistory, RunError> {
+    let (preceding_turns, eligible_count) = sqlx::query_as::<_, (i64, i64)>("SELECT COUNT(*), COUNT(r.id) FROM turns t LEFT JOIN runs r ON r.id = t.selected_run_id AND r.turn_id = t.id AND r.state = 'succeeded' WHERE t.conversation_id = ? AND t.turn_no < ?")
+        .bind(conversation.to_string()).bind(turn_no).fetch_one(&mut *connection)
+        .await.map_err(run_storage_error)?;
+    let rows = sqlx::query_as::<_, (String, String, u32, u32)>("SELECT t.id, r.id, length(CAST(t.user_text AS BLOB)), length(CAST(r.body AS BLOB)) FROM turns t JOIN runs r ON r.id = t.selected_run_id AND r.turn_id = t.id AND r.state = 'succeeded' WHERE t.conversation_id = ? AND t.turn_no < ? ORDER BY t.turn_no DESC LIMIT ?")
+        .bind(conversation.to_string()).bind(turn_no).bind(limit)
+        .fetch_all(connection).await.map_err(run_storage_error)?;
+    let newest_first = rows
+        .into_iter()
+        .map(|(turn, answer, user_bytes, answer_bytes)| {
+            Ok(ContextCandidate {
+                turn_id: Uuid::parse_str(&turn).map_err(run_storage_error)?,
+                answer_id: Uuid::parse_str(&answer).map_err(run_storage_error)?,
+                user_bytes,
+                answer_bytes,
+            })
+        })
+        .collect::<Result<_, RunError>>()?;
+    Ok(ContextHistory {
+        newest_first,
+        eligible_count: eligible_count as usize,
+        preceding_turns: preceding_turns as usize,
+        turn_limit: limit as usize,
+    })
+}
+
+async fn prior_run(
+    connection: &mut SqliteConnection,
+    conversation: Uuid,
+    request: &RunRequest,
+    digest: &str,
+) -> Result<Option<Uuid>, RunError> {
+    let prior = sqlx::query_as::<_, (String, String)>(
+        "SELECT id, request_digest FROM runs WHERE conversation_id = ? AND client_request_id = ?",
+    )
+    .bind(conversation.to_string())
+    .bind(request.client_request_id.to_string())
+    .fetch_optional(connection)
+    .await
+    .map_err(run_storage_error)?;
+    match prior {
+        Some((id, previous_digest)) if previous_digest == digest => {
+            Ok(Some(Uuid::parse_str(&id).map_err(run_storage_error)?))
+        }
+        Some(_) => Err(RunError::IdempotencyConflict),
+        None => Ok(None),
+    }
+}
+
+async fn bump_data_version(connection: &mut SqliteConnection) -> Result<(), RunError> {
+    sqlx::query("UPDATE workspaces SET data_version = data_version + 1 WHERE singleton = 1")
+        .execute(connection)
+        .await
+        .map_err(run_storage_error)?;
+    Ok(())
+}
+
+fn decode_plan(json: &str) -> Result<Option<ContextPlan>, RunError> {
+    let plan: serde_json::Value = serde_json::from_str(json).map_err(run_storage_error)?;
+    if !plan
+        .get("schemaVersion")
+        .is_some_and(|version| version == 2)
+    {
+        return Ok(None);
+    }
+    serde_json::from_value(plan)
+        .map(Some)
+        .map_err(run_storage_error)
+}
+
 fn request_digest(request: &RunRequest) -> String {
     let mut input = format!(
         "{}\0{}\0{}\0{}\0mock-v1:{}:{}",
         request.kind,
-        request.text,
+        request.text.as_deref().unwrap_or_default(),
         request.expected_conversation_version,
         request
             .draft_version
@@ -905,6 +1316,10 @@ fn request_digest(request: &RunRequest) -> String {
     if let Some(model_id) = request.model_id {
         input.push('\0');
         input.push_str(&model_id.to_string());
+    }
+    if let Some(turn_id) = request.turn_id {
+        input.push('\0');
+        input.push_str(&turn_id.to_string());
     }
     let digest = Sha256::digest(input);
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -942,7 +1357,8 @@ mod tests {
             expected_model_route_revision: None,
             model_id: None,
             draft_version: None,
-            text: text.into(),
+            text: Some(text.into()),
+            turn_id: None,
         }
     }
 
@@ -1035,7 +1451,7 @@ mod tests {
             .accept_run(
                 conversation.id,
                 RunRequest {
-                    text: "different payload".into(),
+                    text: Some("different payload".into()),
                     ..request
                 },
             )
@@ -1053,7 +1469,7 @@ mod tests {
         let accepted = service
             .accept_run(
                 conversation.id,
-                request(Uuid::new_v4(), &"停止测试".repeat(20_000)),
+                request(Uuid::new_v4(), &"停止测试".repeat(200)),
             )
             .await
             .unwrap();
@@ -1078,6 +1494,98 @@ mod tests {
         assert!(stopped.finished_at.is_some());
         assert!(!stopped.text.is_empty());
         assert_eq!(service.stop_run(accepted.run_id).await.unwrap(), stopped);
+        let context = service
+            .get_conversation_context(conversation.id)
+            .await
+            .unwrap();
+        let selection = AnswerSelection {
+            expected_conversation_version: context.version,
+            selected_run_id: stopped.run_id,
+        };
+        assert!(matches!(
+            service.select_answer(stopped.turn_id, selection).await,
+            Err(RunError::AnswerNotSuccessful)
+        ));
+        let next = service
+            .accept_run(
+                conversation.id,
+                RunRequest {
+                    expected_conversation_version: context.version,
+                    ..request(Uuid::new_v4(), "继续")
+                },
+            )
+            .await
+            .unwrap();
+        let plan = service.get_run_context(next.run_id).await.unwrap();
+        assert!(plan.items.is_empty());
+        assert_eq!(plan.plan.unwrap().omitted.without_successful_answer, 1);
+        let _ = service.stop_run(next.run_id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_late_model_revision_change_leaves_the_run_unattempted() {
+        use anychat_core::{ProviderService, ProviderWrite};
+        let temporary = tempfile::tempdir().unwrap();
+        let service = Infrastructure::open(&temporary.path().join("workspace"))
+            .await
+            .unwrap();
+        let conversation = service.create_conversation().await.unwrap();
+        let provider = service
+            .create_provider(ProviderWrite {
+                preset_id: None,
+                preset_version: None,
+                name: "Ollama".into(),
+                protocol: "ollama_chat".into(),
+                base_url: "http://127.0.0.1:11434/api".into(),
+                connection_kind: "local".into(),
+                auth_kind: "none".into(),
+                compat_options: serde_json::json!({}),
+                enabled: true,
+            })
+            .await
+            .unwrap();
+        let model = service
+            .add_model(
+                provider.id,
+                provider.version,
+                "model".into(),
+                "model".into(),
+            )
+            .await
+            .unwrap();
+        let mut write = service.begin_write().await.unwrap();
+        let call = prepare_run_call(
+            write.connection(),
+            service.workspace_info().id,
+            Some(model.id),
+            Some(provider.execution_revision),
+            Some(model.route_revision),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let run_id = Uuid::new_v4();
+        let turn_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO turns (id, conversation_id, turn_no, user_text, created_at) VALUES (?, ?, 1, 'question', 0)")
+            .bind(turn_id.to_string()).bind(conversation.id.to_string()).execute(write.connection()).await.unwrap();
+        sqlx::query("INSERT INTO runs (id, conversation_id, turn_id, attempt_no, client_request_id, request_kind, request_digest, model_id, provider_id, prepared_call_json, system_prompt, input_plan_json, created_at, updated_at) VALUES (?, ?, ?, 1, ?, 'send', ?, ?, ?, ?, '', '{}', 0, 0)")
+            .bind(run_id.to_string()).bind(conversation.id.to_string()).bind(turn_id.to_string())
+            .bind(Uuid::new_v4().to_string()).bind("a".repeat(64)).bind(model.id.to_string()).bind(provider.id.to_string())
+            .bind(serde_json::to_string(&call).unwrap()).execute(write.connection()).await.unwrap();
+        write.commit().await.unwrap();
+
+        service
+            .update_model(model.id, model.version, None, false, model.chat_mode)
+            .await
+            .unwrap();
+        let claim = service
+            .start_run(run_id, Some(&call), &CancellationToken::new())
+            .await;
+        assert!(matches!(claim, Err(RunError::ProviderChanged)));
+        assert_eq!(
+            service.get_run(run_id).await.unwrap().dispatch_state,
+            "not_attempted"
+        );
     }
 
     #[tokio::test]

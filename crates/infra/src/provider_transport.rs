@@ -1,8 +1,8 @@
 use std::net::{IpAddr, SocketAddr};
 use std::{collections::HashSet, time::Duration};
 
-use anychat_core::{CatalogCandidate, RunUsage};
-use reqwest::{header, Client, Method, RequestBuilder, Response, Url};
+use anychat_core::{CatalogCandidate, ModelTokenLimits, RunUsage};
+use reqwest::{header, Client, Method, Request, RequestBuilder, Response, Url};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
@@ -31,6 +31,24 @@ pub(crate) struct ProviderCall {
     pub model_route_revision: i64,
     pub remote_confirmed: bool,
     pub compat_options: Value,
+    #[serde(default)]
+    pub token_limits: ModelTokenLimits,
+}
+
+pub(crate) struct ChatInput {
+    pub system_prompt: String,
+    pub current_user: String,
+    pub history: Vec<(String, String)>,
+    pub max_output_tokens: u32,
+}
+
+impl ChatInput {
+    fn messages(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.history
+            .iter()
+            .flat_map(|(user, answer)| [("user", user.as_str()), ("assistant", answer.as_str())])
+            .chain(std::iter::once(("user", self.current_user.as_str())))
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -245,26 +263,44 @@ pub(crate) async fn send_chat(
     client: &Client,
     call: &ProviderCall,
     credential: Option<&str>,
-    system_prompt: &str,
-    user_text: &str,
-    max_output_tokens: u32,
+    input: &ChatInput,
     cancellation: &CancellationToken,
 ) -> Result<Response, TransportError> {
-    let client = tokio::select! {
-        _ = cancellation.cancelled() => return Err(TransportError::Cancelled),
-        client = client_for_call(client, call) => client?,
-    };
-    let (method, url, body) = chat_request(call, system_prompt, user_text, max_output_tokens)?;
-    let request = authorized_request(&client, call, credential, method, url, Some(body))?;
-    let response = tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => return Err(TransportError::Cancelled),
-        response = request.send() => response.map_err(map_network_error)?,
-    };
+    let request = prepare_chat(client, call, credential, input, cancellation).await?;
+    let response = send_prepared_chat(request, cancellation).await?;
     if !response.status().is_success() {
         return Err(TransportError::HttpStatus(response.status().as_u16()));
     }
     Ok(response)
+}
+
+pub(crate) async fn prepare_chat(
+    client: &Client,
+    call: &ProviderCall,
+    credential: Option<&str>,
+    input: &ChatInput,
+    cancellation: &CancellationToken,
+) -> Result<(Client, Request), TransportError> {
+    let client = tokio::select! {
+        _ = cancellation.cancelled() => return Err(TransportError::Cancelled),
+        client = client_for_call(client, call) => client?,
+    };
+    let (method, url, body) = chat_request(call, input)?;
+    let request = authorized_request(&client, call, credential, method, url, Some(body))?
+        .build()
+        .map_err(map_network_error)?;
+    Ok((client, request))
+}
+
+pub(crate) async fn send_prepared_chat(
+    (client, request): (Client, Request),
+    cancellation: &CancellationToken,
+) -> Result<Response, TransportError> {
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err(TransportError::Cancelled),
+        response = client.execute(request) => response.map_err(map_network_error),
+    }
 }
 
 pub(crate) struct StreamDecoder {
@@ -656,20 +692,27 @@ fn contains_frame_boundary(buffer: &[u8], protocol: &str) -> bool {
 
 fn chat_request(
     call: &ProviderCall,
-    system: &str,
-    user: &str,
-    max_output_tokens: u32,
+    input: &ChatInput,
 ) -> Result<(Method, Url, Value), TransportError> {
     let base = Url::parse(&call.base_url).map_err(|_| TransportError::InvalidTarget)?;
+    let system = &input.system_prompt;
+    let max_output_tokens = input.max_output_tokens;
+    let messages = || {
+        input
+            .messages()
+            .map(|(role, text)| json!({"role":role,"content":text}))
+            .collect::<Vec<_>>()
+    };
+    let messages_with_system = || {
+        let mut values = messages();
+        if !system.is_empty() {
+            values.insert(0, json!({"role":"system","content":system}));
+        }
+        values
+    };
     let body = match call.protocol.as_str() {
         "openai_chat_completions" => {
-            let mut messages = Vec::new();
-            if !system.is_empty() {
-                messages.push(json!({"role":"system","content":system}));
-            }
-            messages.push(json!({"role":"user","content":user}));
-            let mut body =
-                json!({"model":call.upstream_model_id,"messages":messages,"stream":true});
+            let mut body = json!({"model":call.upstream_model_id,"messages":messages_with_system(),"stream":true});
             let output_field = call
                 .compat_options
                 .get("maxTokensField")
@@ -687,14 +730,18 @@ fn chat_request(
             ("chat/completions", body)
         }
         "openai_responses" => {
-            let mut body = json!({"model":call.upstream_model_id,"input":[{"role":"user","content":[{"type":"input_text","text":user}]}],"stream":true,"store":false,"max_output_tokens":max_output_tokens});
+            let items: Vec<_> = input
+                .messages()
+                .map(|(role, text)| json!({"role":role,"type":"message","content":text}))
+                .collect();
+            let mut body = json!({"model":call.upstream_model_id,"input":items,"stream":true,"store":false,"max_output_tokens":max_output_tokens});
             if !system.is_empty() {
                 body["instructions"] = json!(system);
             }
             ("responses", body)
         }
         "anthropic_messages" => {
-            let mut body = json!({"model":call.upstream_model_id,"max_tokens":max_output_tokens,"messages":[{"role":"user","content":user}],"stream":true});
+            let mut body = json!({"model":call.upstream_model_id,"max_tokens":max_output_tokens,"messages":messages(),"stream":true});
             if !system.is_empty() {
                 body["system"] = json!(system);
             }
@@ -705,23 +752,17 @@ fn chat_request(
             let endpoint = format!("models/{model}:streamGenerateContent");
             let mut url = append_path(base, &endpoint)?;
             url.query_pairs_mut().append_pair("alt", "sse");
-            let mut body = json!({"contents":[{"role":"user","parts":[{"text":user}]}],"generationConfig":{"maxOutputTokens":max_output_tokens}});
+            let contents: Vec<_> = input.messages().map(|(role, text)| json!({"role":if role == "assistant" {"model"} else {role},"parts":[{"text":text}]})).collect();
+            let mut body = json!({"contents":contents,"generationConfig":{"maxOutputTokens":max_output_tokens}});
             if !system.is_empty() {
                 body["systemInstruction"] = json!({"parts":[{"text":system}]});
             }
             return Ok((Method::POST, url, body));
         }
-        "ollama_chat" => {
-            let mut messages = Vec::new();
-            if !system.is_empty() {
-                messages.push(json!({"role":"system","content":system}));
-            }
-            messages.push(json!({"role":"user","content":user}));
-            (
-                "chat",
-                json!({"model":call.upstream_model_id,"messages":messages,"stream":true,"options":{"num_predict":max_output_tokens}}),
-            )
-        }
+        "ollama_chat" => (
+            "chat",
+            json!({"model":call.upstream_model_id,"messages":messages_with_system(),"stream":true,"options":{"num_predict":max_output_tokens}}),
+        ),
         _ => return Err(TransportError::InvalidTarget),
     };
     Ok((Method::POST, append_path(base, body.0)?, body.1))
@@ -1051,7 +1092,13 @@ mod tests {
             "baseUrl":"https://example.test/gateway/v1beta", "connectionKind":"remote", "authKind":"gemini_api_key",
             "providerRevision":1, "modelRouteRevision":1, "remoteConfirmed":true, "compatOptions":{}
         })).unwrap();
-        let (method, url, body) = chat_request(&call, "system", "user", 64).unwrap();
+        let input = ChatInput {
+            system_prompt: "system".into(),
+            current_user: "user".into(),
+            history: vec![("first".into(), "answer".into())],
+            max_output_tokens: 64,
+        };
+        let (method, url, body) = chat_request(&call, &input).unwrap();
         assert_eq!(method, Method::POST);
         assert_eq!(
             url.path(),
@@ -1059,6 +1106,8 @@ mod tests {
         );
         assert_eq!(url.query(), Some("alt=sse"));
         assert_eq!(body["generationConfig"]["maxOutputTokens"], 64);
+        assert_eq!(body["contents"][1]["role"], "model");
+        assert_eq!(body["contents"][2]["parts"][0]["text"], "user");
     }
 
     #[test]

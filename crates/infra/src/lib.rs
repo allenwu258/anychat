@@ -104,6 +104,7 @@ pub struct Infrastructure {
 struct RunCancellation {
     token: CancellationToken,
     stopped_by_user: Arc<std::sync::atomic::AtomicBool>,
+    provider_changed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Debug)]

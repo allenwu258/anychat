@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+mod context;
 mod providers;
+
+pub use context::*;
 
 pub use providers::{
     provider_presets, provider_protocols, CatalogCandidate, CatalogRefreshResult, ModelRecord,
@@ -91,7 +94,8 @@ pub struct RunRequest {
     pub expected_model_route_revision: Option<i64>,
     pub model_id: Option<Uuid>,
     pub draft_version: Option<i64>,
-    pub text: String,
+    pub text: Option<String>,
+    pub turn_id: Option<Uuid>,
 }
 
 fn send_request_kind() -> String {
@@ -196,6 +200,14 @@ pub enum RunError {
     ModelUnavailable,
     #[error("provider or model configuration changed")]
     ProviderChanged,
+    #[error("only the latest turn can be changed")]
+    TurnFrozen,
+    #[error("only a successful answer can be selected")]
+    AnswerNotSuccessful,
+    #[error("the required input exceeds the local context budget")]
+    ContextTooLarge,
+    #[error("the requested output budget exceeds the model limit")]
+    OutputBudgetInvalid,
 }
 
 #[async_trait]
@@ -203,6 +215,19 @@ pub trait RunService: Send + Sync {
     async fn data_version(&self) -> Result<u64, RunError>;
     async fn list_conversations(&self) -> Result<Vec<ConversationSummary>, RunError>;
     async fn list_turns(&self, conversation_id: Uuid) -> Result<Vec<ConversationTurn>, RunError>;
+    async fn list_turn_runs(&self, turn_id: Uuid) -> Result<Vec<RunSnapshot>, RunError>;
+    async fn select_answer(
+        &self,
+        turn_id: Uuid,
+        request: AnswerSelection,
+    ) -> Result<SelectedAnswer, RunError>;
+    async fn get_run_context(&self, run_id: Uuid) -> Result<RunContext, RunError>;
+    async fn get_conversation_context(&self, id: Uuid) -> Result<ConversationContext, RunError>;
+    async fn update_conversation_context(
+        &self,
+        id: Uuid,
+        update: ConversationContextUpdate,
+    ) -> Result<ConversationContext, RunError>;
     async fn create_conversation(&self) -> Result<ConversationSummary, RunError>;
     async fn accept_run(
         &self,

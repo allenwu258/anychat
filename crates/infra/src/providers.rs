@@ -1,6 +1,6 @@
 use anychat_core::{
-    CatalogCandidate, CatalogRefreshResult, ModelRecord, ProviderCheckResult, ProviderError,
-    ProviderRecord, ProviderService, ProviderSettings, ProviderWrite,
+    CatalogCandidate, CatalogRefreshResult, ModelRecord, ModelTokenLimits, ProviderCheckResult,
+    ProviderError, ProviderRecord, ProviderService, ProviderSettings, ProviderWrite,
 };
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -13,8 +13,8 @@ use uuid::Uuid;
 use crate::{unix_time_millis, Infrastructure};
 
 use super::provider_transport::{
-    list_models as list_upstream_models, normalize_base_url, send_chat, ProviderCall,
-    StreamDecoder, TransportError,
+    list_models as list_upstream_models, normalize_base_url, prepare_chat, send_chat,
+    send_prepared_chat, ChatInput, ProviderCall, StreamDecoder, TransportError,
 };
 
 const PROVIDER_PROTOCOLS: [&str; 5] = [
@@ -25,7 +25,6 @@ const PROVIDER_PROTOCOLS: [&str; 5] = [
     "ollama_chat",
 ];
 const PROBE_OUTPUT_TOKENS: u32 = 64;
-const CHAT_OUTPUT_TOKENS: u32 = 1024;
 
 #[async_trait]
 impl ProviderService for Infrastructure {
@@ -336,7 +335,7 @@ impl ProviderService for Infrastructure {
             .await
             .map_err(provider_storage)?;
         if !enabled {
-            sqlx::query("UPDATE providers SET remote_consent_fingerprint = NULL, version = version + 1, updated_at = ? WHERE workspace_id = ? AND connection_kind = 'remote' AND archived_at IS NULL")
+            sqlx::query("UPDATE providers SET remote_consent_fingerprint = NULL, version = version + 1, execution_revision = execution_revision + 1, updated_at = ? WHERE workspace_id = ? AND connection_kind = 'remote' AND archived_at IS NULL AND remote_consent_fingerprint IS NOT NULL")
                 .bind(now)
                 .bind(self.workspace_info().id.to_string())
                 .execute(transaction.connection())
@@ -737,9 +736,12 @@ impl ProviderService for Infrastructure {
                 &self.provider_http,
                 &call,
                 credential.as_deref(),
-                "只用简短中文回答。",
-                "请回复：连接成功",
-                PROBE_OUTPUT_TOKENS,
+                &ChatInput {
+                    system_prompt: "只用简短中文回答。".into(),
+                    current_user: "请回复：连接成功".into(),
+                    history: Vec::new(),
+                    max_output_tokens: PROBE_OUTPUT_TOKENS,
+                },
                 &cancellation,
             )
             .await?;
@@ -1040,6 +1042,7 @@ impl Infrastructure {
                 .map_err(provider_storage)?
                 .unwrap_or_default(),
             remote_confirmed,
+            token_limits: ModelTokenLimits::default(),
             compat_options: serde_json::from_str(
                 &row.try_get::<String, _>(13).map_err(provider_storage)?,
             )
@@ -1096,7 +1099,7 @@ impl Infrastructure {
 
     async fn cancel_provider_runs(&self, provider_id: Uuid) {
         let run_ids = sqlx::query_scalar::<_, String>(
-            "SELECT id FROM runs WHERE provider_id = ? AND state IN ('queued', 'running')",
+            "SELECT r.id FROM runs r JOIN providers p ON p.id = r.provider_id WHERE p.id = ? AND r.state IN ('queued', 'running') AND (p.enabled = 0 OR json_extract(r.prepared_call_json, '$.providerRevision') IS NOT p.execution_revision)",
         )
         .bind(provider_id.to_string())
         .fetch_all(&self.pool)
@@ -1107,7 +1110,7 @@ impl Infrastructure {
 
     async fn cancel_model_runs(&self, model_id: Uuid) {
         let run_ids = sqlx::query_scalar::<_, String>(
-            "SELECT id FROM runs WHERE model_id = ? AND state IN ('queued', 'running')",
+            "SELECT r.id FROM runs r JOIN models m ON m.id = r.model_id WHERE m.id = ? AND r.state IN ('queued', 'running') AND json_extract(r.prepared_call_json, '$.modelRouteRevision') IS NOT m.route_revision",
         )
         .bind(model_id.to_string())
         .fetch_all(&self.pool)
@@ -1121,6 +1124,9 @@ impl Infrastructure {
             for run_id in run_ids {
                 if let Ok(run_id) = Uuid::parse_str(&run_id) {
                     if let Some(control) = cancellations.get(&run_id) {
+                        control
+                            .provider_changed
+                            .store(true, std::sync::atomic::Ordering::Release);
                         control.token.cancel();
                     }
                 }
@@ -1327,7 +1333,7 @@ pub(crate) async fn prepare_run_call(
     let Some(model_id) = requested_model_id else {
         return Ok(None);
     };
-    let row = sqlx::query("SELECT p.id, m.id, m.upstream_id, p.name, COALESCE(m.alias, m.display_name), p.protocol, p.base_url, p.connection_kind, p.auth_kind, p.credential_slot_id, p.execution_revision, m.route_revision, p.remote_consent_fingerprint, p.compat_options_json, p.enabled, m.enabled, m.routing_state, m.chat_mode FROM providers p JOIN models m ON m.provider_id = p.id WHERE m.id = ? AND p.workspace_id = ? AND m.workspace_id = ? AND p.archived_at IS NULL AND m.archived_at IS NULL")
+    let row = sqlx::query("SELECT p.id, m.id, m.upstream_id, p.name, COALESCE(m.alias, m.display_name), p.protocol, p.base_url, p.connection_kind, p.auth_kind, p.credential_slot_id, p.execution_revision, m.route_revision, p.remote_consent_fingerprint, p.compat_options_json, p.enabled, m.enabled, m.routing_state, m.chat_mode, m.capabilities_json FROM providers p JOIN models m ON m.provider_id = p.id WHERE m.id = ? AND p.workspace_id = ? AND m.workspace_id = ? AND p.archived_at IS NULL AND m.archived_at IS NULL")
         .bind(model_id.to_string())
         .bind(workspace_id.to_string())
         .bind(workspace_id.to_string())
@@ -1379,6 +1385,20 @@ pub(crate) async fn prepare_run_call(
     if auth_kind != "none" && credential_slot_id.is_none() {
         return Err(ProviderError::CredentialMissing);
     }
+    let capabilities: Value =
+        serde_json::from_str(row.try_get("capabilities_json").map_err(provider_storage)?)
+            .map_err(provider_storage)?;
+    let capacity = |key| {
+        capabilities
+            .get(key)
+            .and_then(|value| {
+                value
+                    .as_u64()
+                    .or_else(|| value.get("value").and_then(Value::as_u64))
+            })
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|limit| *limit > 0)
+    };
     Ok(Some(ProviderCall {
         provider_id: row.try_get(0).map_err(provider_storage)?,
         model_id: row.try_get(1).map_err(provider_storage)?,
@@ -1393,6 +1413,11 @@ pub(crate) async fn prepare_run_call(
         provider_revision,
         model_route_revision: route_revision,
         remote_confirmed,
+        token_limits: ModelTokenLimits {
+            shared: capacity("contextWindowTokens"),
+            input: capacity("maxInputTokens").or_else(|| capacity("inputTokenLimit")),
+            output: capacity("maxOutputTokens").or_else(|| capacity("outputTokenLimit")),
+        },
         compat_options: serde_json::from_str(
             &row.try_get::<String, _>(13).map_err(provider_storage)?,
         )
@@ -1570,35 +1595,50 @@ mod windows_credentials {
     }
 }
 
-pub(crate) async fn invoke_provider_for_run(
+pub(crate) async fn prepare_provider_request(
     infrastructure: &Infrastructure,
     call: &ProviderCall,
-    system_prompt: &str,
-    user_text: &str,
+    input: &ChatInput,
     cancellation: &CancellationToken,
-    mut current_revision: i64,
-    run_id: Uuid,
-) -> Result<(&'static str, Option<anychat_core::RunUsage>), &'static str> {
+) -> Result<(reqwest::Client, reqwest::Request), &'static str> {
     let credential = match infrastructure.credential_for_call(call) {
         Ok(credential) => credential,
         Err(_) => return Err("CREDENTIAL_MISSING"),
     };
-    let response = match send_chat(
+    prepare_chat(
         &infrastructure.provider_http,
         call,
         credential.as_deref(),
-        system_prompt,
-        user_text,
-        CHAT_OUTPUT_TOKENS,
+        input,
         cancellation,
     )
     .await
-    {
-        Ok(response) => response,
-        Err(error) => return Err(transport_run_code(error)),
-    };
+    .map_err(transport_run_code)
+}
+
+pub(crate) async fn invoke_provider_for_run(
+    infrastructure: &Infrastructure,
+    protocol: &str,
+    request: (reqwest::Client, reqwest::Request),
+    cancellation: &CancellationToken,
+    current_revision: i64,
+    run_id: Uuid,
+) -> Result<(&'static str, Option<anychat_core::RunUsage>), &'static str> {
+    let response = send_prepared_chat(request, cancellation)
+        .await
+        .map_err(transport_run_code)?;
+    let mut current_revision = infrastructure
+        .observe_provider_response(run_id, current_revision)
+        .await
+        .map_err(|_| "RUN_STATE_CHANGED")?
+        .ok_or("RUN_STATE_CHANGED")?;
+    if !response.status().is_success() {
+        return Err(transport_run_code(TransportError::HttpStatus(
+            response.status().as_u16(),
+        )));
+    }
     let mut stream = response.bytes_stream();
-    let mut decoder = StreamDecoder::new(&call.protocol);
+    let mut decoder = StreamDecoder::new(protocol);
     loop {
         let chunk = tokio::select! {
             biased;
@@ -1664,34 +1704,14 @@ fn transport_run_code(error: TransportError) -> &'static str {
     }
 }
 
-pub(crate) async fn load_run_call(
-    infrastructure: &Infrastructure,
-    run_id: Uuid,
-) -> Result<Option<(ProviderCall, String, String)>, ProviderError> {
-    let row = sqlx::query("SELECT runs.prepared_call_json, turns.user_text, runs.system_prompt FROM runs JOIN turns ON turns.id = runs.turn_id WHERE runs.id = ? AND runs.provider_id IS NOT NULL")
-        .bind(run_id.to_string())
-        .fetch_optional(&infrastructure.pool)
-        .await
-        .map_err(provider_storage)?;
-    let Some(row) = row else { return Ok(None) };
-    let json: String = row.try_get(0).map_err(provider_storage)?;
-    let call = serde_json::from_str(&json)
-        .map_err(|_| ProviderError::Storage("prepared provider call is invalid".into()))?;
-    Ok(Some((
-        call,
-        row.try_get(2).map_err(provider_storage)?,
-        row.try_get(1).map_err(provider_storage)?,
-    )))
-}
-
 pub(crate) async fn revalidate_run_call(
-    infrastructure: &Infrastructure,
+    connection: &mut SqliteConnection,
     call: &ProviderCall,
 ) -> Result<(), ProviderError> {
-    let row = sqlx::query("SELECT p.execution_revision, p.enabled, p.credential_slot_id, p.remote_consent_fingerprint, p.connection_kind, p.protocol, p.base_url, m.route_revision, m.enabled, m.routing_state FROM providers p JOIN models m ON m.provider_id = p.id WHERE p.id = ? AND m.id = ? AND p.archived_at IS NULL AND m.archived_at IS NULL")
+    let row = sqlx::query("SELECT p.execution_revision, p.enabled, p.credential_slot_id, p.remote_consent_fingerprint, p.connection_kind, p.protocol, p.base_url, m.route_revision, m.enabled, m.routing_state, s.remote_enabled FROM providers p JOIN models m ON m.provider_id = p.id JOIN settings s ON s.workspace_id = p.workspace_id WHERE p.id = ? AND m.id = ? AND p.archived_at IS NULL AND m.archived_at IS NULL")
         .bind(&call.provider_id)
         .bind(&call.model_id)
-        .fetch_optional(&infrastructure.pool)
+        .fetch_optional(connection)
         .await
         .map_err(provider_storage)?
         .ok_or(ProviderError::NotFound)?;
@@ -1710,13 +1730,7 @@ pub(crate) async fn revalidate_run_call(
         return Err(ProviderError::VersionConflict);
     }
     if call.connection_kind == "remote" {
-        let remote_enabled = sqlx::query_scalar::<_, i64>(
-            "SELECT remote_enabled FROM settings WHERE workspace_id = ?",
-        )
-        .bind(infrastructure.workspace_info().id.to_string())
-        .fetch_one(&infrastructure.pool)
-        .await
-        .map_err(provider_storage)?;
+        let remote_enabled: i64 = row.try_get("remote_enabled").map_err(provider_storage)?;
         let consent: Option<String> = row.try_get(3).map_err(provider_storage)?;
         if remote_enabled == 0 {
             return Err(ProviderError::RemoteDisabled);
@@ -1727,7 +1741,6 @@ pub(crate) async fn revalidate_run_call(
             return Err(ProviderError::RemoteConfirmationRequired);
         }
     }
-    infrastructure.credential_for_call(call)?;
     Ok(())
 }
 

@@ -45,6 +45,30 @@ export type AcceptedRun = {
   revision: number;
 };
 
+export type RunContext = {
+  currentTurnId: string;
+  items: { position: number; sourceTurnId: string; sourceRunId: string }[];
+  systemPrompt: string;
+  dispatchState: string;
+  usage: RunSnapshot['usage'];
+  legacy: boolean;
+  estimator?: string;
+  budget?: {
+    inputLimitTokens: number;
+    reservedOutputTokens: number;
+    estimatedInputTokens: number;
+    historyTurnLimit: number;
+    inputLimitSource: string;
+  };
+  omitted?: { withoutSuccessfulAnswer: number; historyLimit: number; inputBudget: number };
+};
+
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number, readonly code?: string) {
+    super(message);
+  }
+}
+
 export type ApiErrorBody = {
   code: string;
   message: string;
@@ -64,7 +88,7 @@ export async function api<T>(path: string, epoch: string, init: RequestInit = {}
   const response = await fetch(path, { ...init, headers });
   if (!response.ok) {
     const error = (await response.json().catch(() => null)) as ApiErrorBody | null;
-    throw new Error(error?.message ?? '请求未能完成，请重试。');
+    throw new ApiError(error?.message ?? '请求未能完成，请重试。', response.status, error?.code);
   }
   if (response.status === 204) return undefined as T;
   return (await response.json()) as T;
@@ -76,7 +100,7 @@ export async function watchRun(
   signal: AbortSignal,
   onSnapshot: (snapshot: RunSnapshot) => void,
   onDelta: (delta: string, revision: number) => void,
-  onState: (state: string, revision: number) => void,
+  onState: (state: string, dispatchState: string, revision: number) => void,
   onSessionExpired: () => void,
 ): Promise<void> {
   while (!signal.aborted) {
@@ -126,8 +150,8 @@ export async function watchRun(
               if (eventName === 'terminal') terminal = true;
             } else if (eventName === 'delta' && payload.textDelta !== undefined) {
               onDelta(payload.textDelta, payload.revision);
-            } else if (eventName === 'state') {
-              onState(payload.state, payload.revision);
+            } else if (eventName === 'state' && payload.dispatchState) {
+              onState(payload.state, payload.dispatchState, payload.revision);
             }
           }
           boundary = buffer.indexOf('\n\n');

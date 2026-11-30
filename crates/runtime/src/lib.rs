@@ -911,7 +911,13 @@ mod tests {
                         let valid = body["model"] == "fixture:latest"
                             && body["stream"] == true
                             && ((user == "请回复：连接成功" && budget == 64)
-                                || (user == "你好上游" && budget == 1024));
+                                || (user == "你好上游" && budget == 1024)
+                                || (user == "继续" && budget == 128 && body["messages"] == json!([
+                                    {"role":"system","content":"保留指令"},
+                                    {"role":"user","content":"你好上游"},
+                                    {"role":"assistant","content":"上游回复"},
+                                    {"role":"user","content":"继续"}
+                                ])));
                         if !valid {
                             return StatusCode::BAD_REQUEST.into_response();
                         }
@@ -1035,6 +1041,110 @@ mod tests {
         assert_eq!(snapshot["text"], "上游回复");
         assert_eq!(snapshot["finishReason"], "length");
         assert_eq!(snapshot["usage"], json!({"inputTokens":5,"outputTokens":7}));
+        let conversation_id = conversation["id"].as_str().unwrap();
+        let turn_id = snapshot["turnId"].as_str().unwrap();
+        let runs_path = format!("/api/v1/conversations/{conversation_id}/runs");
+        let task_context = format!("/api/v1/conversations/{conversation_id}/context");
+        let mut version = request("GET", task_context.clone(), Value::Null, "HTTP/1.1 200").await
+            ["version"]
+            .clone();
+        let regenerate = json!({
+            "kind":"regenerate", "turnId": turn_id, "clientRequestId": uuid::Uuid::new_v4(),
+            "expectedConversationVersion":version, "modelId":model["id"],
+            "expectedProviderRevision":model["providerRevision"], "expectedModelRouteRevision":model["modelRouteRevision"],
+        });
+        let second = request(
+            "POST",
+            runs_path.clone(),
+            regenerate.clone(),
+            "HTTP/1.1 202",
+        )
+        .await;
+        let replay = request("POST", runs_path.clone(), regenerate, "HTTP/1.1 202").await;
+        assert_eq!(second["runId"], replay["runId"]);
+        let version_path = format!("/api/v1/runs/{}", second["runId"].as_str().unwrap());
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let run = request("GET", version_path.clone(), Value::Null, "HTTP/1.1 200").await;
+                if matches!(run["state"].as_str(), Some("succeeded" | "failed")) {
+                    assert_eq!(run["state"], "succeeded", "{run}");
+                    assert_eq!(run["attemptNo"], 2);
+                    assert_eq!(run["turnId"], turn_id);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let attempts = request(
+            "GET",
+            format!("/api/v1/turns/{turn_id}/runs"),
+            Value::Null,
+            "HTTP/1.1 200",
+        )
+        .await;
+        assert_eq!(attempts.as_array().unwrap().len(), 2);
+        version = request("GET", task_context.clone(), Value::Null, "HTTP/1.1 200").await
+            ["version"]
+            .clone();
+        let selection_path = format!("/api/v1/turns/{turn_id}/selection");
+        let selection = request(
+            "PATCH",
+            selection_path.clone(),
+            json!({
+                "expectedConversationVersion": version, "selectedRunId":snapshot["runId"]
+            }),
+            "HTTP/1.1 200",
+        )
+        .await;
+        let settings = request("PATCH", task_context.clone(), json!({
+            "expectedVersion":selection["conversationVersion"], "systemPrompt":"保留指令", "params":{"maxOutputTokens":128}
+        }), "HTTP/1.1 200").await;
+        let next = request("POST", runs_path, json!({
+            "kind":"send", "clientRequestId":uuid::Uuid::new_v4(), "expectedConversationVersion":settings["version"],
+            "modelId":model["id"], "expectedProviderRevision":model["providerRevision"],
+            "expectedModelRouteRevision":model["modelRouteRevision"], "text":"继续"
+        }), "HTTP/1.1 202").await;
+        let next_path = format!("/api/v1/runs/{}", next["runId"].as_str().unwrap());
+        let context = request(
+            "GET",
+            format!("{next_path}/context"),
+            Value::Null,
+            "HTTP/1.1 200",
+        )
+        .await;
+        assert_eq!(
+            context["items"],
+            json!([{"position":0,"sourceTurnId":turn_id,"sourceRunId":snapshot["runId"]}])
+        );
+        assert_eq!(context["systemPrompt"], "保留指令");
+        assert_eq!(context["budget"]["reservedOutputTokens"], 128);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let run = request("GET", next_path.clone(), Value::Null, "HTTP/1.1 200").await;
+                if matches!(run["state"].as_str(), Some("succeeded" | "failed")) {
+                    assert_eq!(run["state"], "succeeded", "{run}");
+                    assert_eq!(run["dispatchState"], "response_observed");
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let version =
+            request("GET", task_context, Value::Null, "HTTP/1.1 200").await["version"].clone();
+        let locked = request(
+            "PATCH",
+            selection_path,
+            json!({
+                "expectedConversationVersion":version, "selectedRunId":second["runId"]
+            }),
+            "HTTP/1.1 409",
+        )
+        .await;
+        assert_eq!(locked["code"], "TURN_FROZEN");
         runtime.shutdown().await;
         upstream.abort();
     }
