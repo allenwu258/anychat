@@ -4,8 +4,6 @@ AnyChat 是一个本地优先的 AI 聊天工具，采用 Rust、React 和 SQLit
 
 ## 开发
 
-DEV-01 工程骨架、DEV-02 桌面/服务启动和 DEV-03 文件型工作区已接入。DEV-04 已打通模拟聊天、任务持久化、停止控制与实时观察基础链路。模拟助手用于验证本地任务流程，真实 Provider 按 DEV-05 接入。
-
 Launcher 持有服务模式 Runtime，Tauri App 持有桌面 Runtime。两种模式使用同一工作区路径、操作系统独占锁、SQLite 数据库和 HTTP 启动授权。桌面或服务入口打开后可创建会话、发送消息并恢复已经提交的对话记录。
 
 ```powershell
@@ -31,8 +29,12 @@ cargo run -p anychat-launcher -- --mode service --frontend-port auto --backend-p
 cargo run -p anychat-launcher -- --help
 ```
 
-发布 Launcher 时先构建共享前端资源，再将资源编入独立服务可执行文件。
+## Windows 发布候选
 
 ```powershell
-pnpm launcher:build
+pnpm install --frozen-lockfile
+./scripts/build-windows-release.ps1
+./scripts/verify-windows-release.ps1 -Archive target/windows-release/AnyChat-0.1.0-windows-x64-unsigned.zip -Desktop
 ```
+
+发布脚本将同一次 Web 构建编入 `anychat.exe` 和 `anychat-launcher.exe`，生成 ZIP 和 SHA-256 文件。桌面检查需在有 WebView2 的交互式 Windows 会话执行。省略 `-Desktop` 可运行服务验证。 [Windows 使用说明](release/WINDOWS.md) · [发布验证](release/VERIFICATION.md)

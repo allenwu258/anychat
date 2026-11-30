@@ -181,6 +181,10 @@ impl SearchService for Infrastructure {
         let use_fts = normalized.chars().count() >= 3;
         if use_fts {
             statement.push("search_fts JOIN search_documents d ON d.id = search_fts.rowid ");
+        } else if scope == "all" {
+            // Scan the ordered index for short global queries so frequent terms
+            // stop at the page limit instead of sorting every matching document.
+            statement.push("search_documents d INDEXED BY search_activity_idx CROSS ");
         } else {
             statement.push("search_documents d ");
         }

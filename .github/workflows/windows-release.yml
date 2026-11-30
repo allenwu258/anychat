@@ -1,0 +1,81 @@
+name: Windows release candidate
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      sign:
+        description: Build a timestamped Authenticode-signed candidate
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    environment: ${{ inputs.sign && 'windows-signing' || 'windows-ci' }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .node-version
+      - uses: pnpm/action-setup@v4
+      - name: Verify toolchain and install locked dependencies
+        shell: pwsh
+        run: |
+          rustup show active-toolchain
+          rustc --version
+          pnpm install --frozen-lockfile
+      - name: Build, package and optionally sign
+        shell: pwsh
+        env:
+          SIGN_RELEASE: ${{ inputs.sign }}
+          SIGNING_PFX: ${{ inputs.sign && secrets.ANYCHAT_WINDOWS_SIGNING_PFX_BASE64 || '' }}
+          SIGNING_PASSWORD: ${{ inputs.sign && secrets.ANYCHAT_WINDOWS_SIGNING_PASSWORD || '' }}
+          SIGNING_THUMBPRINT: ${{ inputs.sign && vars.ANYCHAT_WINDOWS_SIGNING_THUMBPRINT || '' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:SIGN_RELEASE -eq 'true') {
+            if (!$env:SIGNING_PFX -or !$env:SIGNING_PASSWORD -or !$env:SIGNING_THUMBPRINT) {
+              throw 'Configure the windows-signing environment certificate, password and thumbprint.'
+            }
+            $pfx = Join-Path $env:RUNNER_TEMP "$([guid]::NewGuid()).pfx"
+            try {
+              [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGNING_PFX))
+              $password = ConvertTo-SecureString $env:SIGNING_PASSWORD -AsPlainText -Force
+              $certificates = @(Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password)
+              if ($env:SIGNING_THUMBPRINT -notin $certificates.Thumbprint) {
+                throw 'The imported signing certificate did not match the requested thumbprint.'
+              }
+              Remove-Item Env:SIGNING_PFX, Env:SIGNING_PASSWORD
+              Remove-Item -LiteralPath $pfx
+              ./scripts/build-windows-release.ps1 -CertificateThumbprint $env:SIGNING_THUMBPRINT
+            } finally {
+              if (Test-Path -LiteralPath $pfx) { Remove-Item -LiteralPath $pfx }
+            }
+          } else {
+            ./scripts/build-windows-release.ps1
+          }
+      - name: Test Rust and inspect the portable package
+        shell: pwsh
+        run: |
+          cargo fmt --all -- --check
+          cargo test --locked --workspace
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          $archive = (Get-ChildItem target/windows-release/*.zip | Select-Object -First 1).FullName
+          ./scripts/verify-windows-release.ps1 -Archive $archive -RequireSignature:([bool]::Parse('${{ inputs.sign || false }}'))
+      - uses: actions/upload-artifact@v4
+        with:
+          name: anychat-windows-x64
+          path: |
+            target/windows-release/*.zip
+            target/windows-release/*.sha256
+            target/windows-release/verification.json
+          if-no-files-found: error

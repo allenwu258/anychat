@@ -433,14 +433,24 @@ impl Runtime {
             return;
         }
         self.0.shutdown.cancel();
+        self.0.auth.revoke_all();
         let mut servers = self.0.servers.lock().await;
         for server in servers.iter() {
             if let Some(handle) = &server.tls_handle {
                 handle.graceful_shutdown(Some(Duration::from_secs(5)));
             }
         }
-        for server in servers.drain(..) {
-            let _ = tokio::time::timeout(Duration::from_secs(6), server.task).await;
+        for mut server in servers.drain(..) {
+            if tokio::time::timeout(Duration::from_secs(6), &mut server.task)
+                .await
+                .is_err()
+            {
+                if let Some(handle) = server.tls_handle {
+                    handle.shutdown();
+                }
+                server.task.abort();
+                let _ = server.task.await;
+            }
         }
         self.0.infrastructure.shutdown_runs().await;
         self.0.infrastructure.close().await;

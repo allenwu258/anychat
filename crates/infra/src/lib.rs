@@ -19,6 +19,7 @@ use uuid::Uuid;
 mod backup;
 mod chat;
 mod history;
+mod migrations;
 mod provider_transport;
 mod providers;
 mod runs;
@@ -78,6 +79,14 @@ pub enum InfrastructureError {
     Sqlite(#[from] sqlx::Error),
     #[error("SQLite migration failed: {0}")]
     Migration(#[from] MigrateError),
+    #[error("could not create an upgrade backup in {directory}: {reason}")]
+    MigrationBackup { directory: PathBuf, reason: String },
+    #[error("workspace upgrade failed: {source}\nPre-upgrade database: {backup}")]
+    UpgradeFailed {
+        backup: PathBuf,
+        #[source]
+        source: Box<InfrastructureError>,
+    },
     #[error("SQLite does not provide a required capability: {0}")]
     MissingCapability(String),
     #[error("SQLite workspace has a foreign-key violation in table {table} at row {rowid:?}")]
@@ -158,7 +167,7 @@ impl Infrastructure {
             .await?;
 
         validate_sqlite_capabilities(&pool).await?;
-        MIGRATOR.run(&pool).await?;
+        migrations::run(&pool, &workspace_root, &MIGRATOR).await?;
         validate_foreign_keys(&pool).await?;
         let workspace_info = initialize_workspace(&pool).await?;
         let provider_http = reqwest::Client::builder()
@@ -310,8 +319,13 @@ impl WriteTransaction {
 }
 
 async fn validate_foreign_keys(pool: &Pool<Sqlite>) -> Result<(), InfrastructureError> {
+    let mut connection = pool.acquire().await?;
+    check_foreign_keys(&mut connection).await
+}
+
+async fn check_foreign_keys(connection: &mut SqliteConnection) -> Result<(), InfrastructureError> {
     let violation = sqlx::query("PRAGMA foreign_key_check")
-        .fetch_optional(pool)
+        .fetch_optional(connection)
         .await?;
     if let Some(violation) = violation {
         return Err(InfrastructureError::ForeignKeyViolation {

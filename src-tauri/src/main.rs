@@ -8,12 +8,16 @@ use url::Url;
 
 fn main() {
     if let Err(error) = start() {
-        show_startup_error(&format!("AnyChat could not start.\n\n{error}"));
+        show_startup_error(&format!("AnyChat 无法启动。\n\n{error}"));
         std::process::exit(1);
     }
 }
 
 fn start() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    tauri::webview_version().map_err(|error| {
+        format!("无法加载 Microsoft Edge WebView2 Runtime。请在当前 Windows 用户下安装 Evergreen x64 Runtime，然后重新打开 AnyChat。\n\nhttps://developer.microsoft.com/microsoft-edge/webview2/\n\n{error}")
+    })?;
     let workspace = workspace_path()?;
     let runtime =
         tauri::async_runtime::block_on(Runtime::start_desktop(RuntimePlan::desktop(workspace)))?;
@@ -25,7 +29,7 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
     let page_url = Url::parse(&page_url)?;
 
     let runtime_on_exit = runtime.clone();
-    tauri::Builder::default()
+    let result = tauri::Builder::default()
         .manage(runtime)
         .setup(move |app| {
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(page_url.clone()))
@@ -35,10 +39,14 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
                 .build()?;
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .map_err(Box::<dyn std::error::Error>::from)?;
+        .build(tauri::generate_context!());
 
+    let result = result.map(|app| app.run_return(|_, _| {}));
     tauri::async_runtime::block_on(runtime_on_exit.shutdown());
+    let exit_code = result?;
+    if exit_code != 0 {
+        return Err(format!("桌面事件循环退出，状态码 {exit_code}").into());
+    }
     Ok(())
 }
 

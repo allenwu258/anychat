@@ -82,6 +82,7 @@ dependencies = [
  "base64 0.22.1",
  "futures-util",
  "hmac",
+ "libsqlite3-sys",
  "reqwest",
  "serde",
  "serde_json",

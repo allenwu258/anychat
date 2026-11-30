@@ -101,7 +101,8 @@ export default function ProviderSettingsPage({ epoch, onClose, onDefaultModelCha
   const selectedProvider = providers.find((provider) => provider.id === selectedProviderId) ?? null;
   const canProbe = selectedProvider?.enabled && (selectedProvider.connectionKind === 'local'
     || (settings.remoteEnabled && selectedProvider.remoteConfirmed));
-  const selectedProtocol = protocols.find((protocol) => protocol.id === draft.protocol) ?? protocols[0];
+  const supportsKeyless = draft.connectionKind === 'local'
+    && ['openai_chat_completions', 'openai_responses'].includes(draft.protocol);
   const currentModels = useMemo(
     () => models.filter((model) => model.providerId === selectedProviderId),
     [models, selectedProviderId],
@@ -109,8 +110,20 @@ export default function ProviderSettingsPage({ epoch, onClose, onDefaultModelCha
 
   const protocolFields = <>
     {draft.protocol === 'anthropic_messages' && <label>鉴权方式<select value={draft.authKind} onChange={(event) => setDraft((current) => ({ ...current, authKind: event.target.value, secret: '' }))}><option value="bearer">Bearer</option><option value="anthropic_api_key">X-API-Key（兼容）</option></select></label>}
+    {supportsKeyless && <label>鉴权方式<select value={draft.authKind} onChange={(event) => setDraft((current) => ({ ...current, authKind: event.target.value, secret: '' }))}><option value="bearer">Bearer</option><option value="none">无鉴权</option></select></label>}
     {draft.protocol === 'openai_chat_completions' && <label>输出上限字段<select value={draft.maxTokensField} onChange={(event) => setDraft((current) => ({ ...current, maxTokensField: event.target.value }))}><option value="max_completion_tokens">max_completion_tokens</option><option value="max_tokens">max_tokens（兼容）</option></select></label>}
   </>;
+  const connectionField = (
+    <label>连接类型
+      <select value={draft.connectionKind} onChange={(event) => changeConnection(event.target.value as typeof draft.connectionKind)}>
+        {draft.protocol !== 'ollama_chat' && <option value="remote">远程 HTTPS</option>}
+        <option value="local">本机 / 局域网 HTTP</option>
+      </select>
+    </label>
+  );
+  const addressHelp = draft.connectionKind === 'local'
+    ? '使用回环或私有 IP，填写完整 API 根地址，例如 http://192.168.1.20:8080/v1。'
+    : '地址需包含 API 版本和网关前缀，例如 https://gateway.example/v1。';
 
   const reload = useCallback(async () => {
     const [loadedProtocols, loadedPresets, loadedProviders, loadedSettings] = await Promise.all([
@@ -149,6 +162,15 @@ export default function ProviderSettingsPage({ epoch, onClose, onDefaultModelCha
       maxTokensField: initialDraft.maxTokensField,
     }));
     setSelectedPresetId('');
+  }
+
+  function changeConnection(connectionKind: typeof draft.connectionKind) {
+    setDraft((current) => ({
+      ...current,
+      connectionKind,
+      authKind: connectionKind === 'remote' && current.authKind === 'none' ? 'bearer' : current.authKind,
+      secret: '',
+    }));
   }
 
   function applyPreset(presetId: string) {
@@ -561,9 +583,10 @@ export default function ProviderSettingsPage({ epoch, onClose, onDefaultModelCha
               {editingProvider && <section className="provider-card provider-edit-card"><div className="provider-card-title"><div><h3>编辑 Provider</h3><p>修改目标会使已有模型路由需要复核</p></div></div><form className="provider-create-form" onSubmit={(event) => void saveProviderChanges(event)}>
                 <label>显示名称<input value={draft.name} onChange={(event) => setDraft((current) => ({ ...current, name: event.target.value }))} required /></label>
                 <label>协议<select value={draft.protocol} onChange={(event) => changeProtocol(event.target.value)}>{protocols.map((protocol) => <option value={protocol.id} key={protocol.id}>{protocol.name}</option>)}</select></label>
-                <label>连接类型<select value={draft.connectionKind} onChange={(event) => setDraft((current) => ({ ...current, connectionKind: event.target.value as 'local' | 'remote' }))}><option value="remote">远程 HTTPS</option><option value="local">本机回环</option></select></label>
+                {connectionField}
                 <label>API 根地址<input value={draft.baseUrl} onChange={(event) => setDraft((current) => ({ ...current, baseUrl: event.target.value }))} spellCheck={false} required /></label>
                 {protocolFields}
+                <p className="field-help">{addressHelp}</p>
                 <label className="provider-enabled-field"><span>启用 Provider</span><input type="checkbox" checked={providerEnabled} onChange={(event) => setProviderEnabled(event.target.checked)} /></label>
                 {draft.authKind !== 'none' && <label>轮换 API 凭据<input type="password" autoComplete="new-password" value={draft.secret} onChange={(event) => setDraft((current) => ({ ...current, secret: event.target.value }))} placeholder="留空以保留当前凭据" /></label>}
                 <div className="provider-create-actions"><button className="secondary-button" type="button" onClick={() => setEditingProvider(false)}>取消</button><button className="primary-button" disabled={busy || !draft.name.trim()}>保存更改</button></div>
@@ -625,11 +648,11 @@ export default function ProviderSettingsPage({ epoch, onClose, onDefaultModelCha
                 <label>服务预设<select value={selectedPresetId} onChange={(event) => applyPreset(event.target.value)}><option value="">自定义 Provider</option>{presets.map((preset) => <option key={preset.id} value={preset.id}>{preset.name}</option>)}</select></label>
                 <label>显示名称<input value={draft.name} onChange={(event) => setDraft((current) => ({ ...current, name: event.target.value }))} placeholder="例如 OpenAI 工作区" required /></label>
                 <label>协议<select value={draft.protocol} onChange={(event) => changeProtocol(event.target.value)}>{protocols.map((protocol) => <option value={protocol.id} key={protocol.id}>{protocol.name}</option>)}</select></label>
-                <label>连接类型<select value={draft.connectionKind} onChange={(event) => setDraft((current) => ({ ...current, connectionKind: event.target.value as 'local' | 'remote' }))}><option value="remote">远程 HTTPS</option><option value="local">本机回环</option></select></label>
+                {connectionField}
                 <label>API 根地址<input value={draft.baseUrl} onChange={(event) => setDraft((current) => ({ ...current, baseUrl: event.target.value }))} spellCheck={false} required /></label>
                 {protocolFields}
-                <p className="field-help">地址需包含 API 版本和网关前缀，例如 https://gateway.example/v1。</p>
-                {selectedProtocol && selectedProtocol.authKind !== 'none' && <label>API 凭据<input type="password" autoComplete="new-password" value={draft.secret} onChange={(event) => setDraft((current) => ({ ...current, secret: event.target.value }))} placeholder="粘贴 API Key" /></label>}
+                <p className="field-help">{addressHelp}</p>
+                {draft.authKind !== 'none' && <label>API 凭据<input type="password" autoComplete="new-password" value={draft.secret} onChange={(event) => setDraft((current) => ({ ...current, secret: event.target.value }))} placeholder="粘贴 API Key" /></label>}
                 <div className="provider-create-actions"><button className="secondary-button" type="button" onClick={onClose}>取消</button><button className="primary-button" disabled={busy || !draft.name.trim()}>{busy ? '保存中…' : '保存 Provider'}</button></div>
               </form>
             </section>

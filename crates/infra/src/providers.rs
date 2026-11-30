@@ -1201,6 +1201,9 @@ pub(crate) fn validate_provider_write(
         "ollama_chat" => value.auth_kind == "none",
         "anthropic_messages" => matches!(value.auth_kind.as_str(), "bearer" | "anthropic_api_key"),
         "gemini_generate_content" => value.auth_kind == "gemini_api_key",
+        "openai_chat_completions" | "openai_responses" if value.connection_kind == "local" => {
+            matches!(value.auth_kind.as_str(), "none" | "bearer")
+        }
         _ => value.auth_kind == "bearer",
     };
     if !auth_matches
@@ -1802,6 +1805,25 @@ mod tests {
             auth_kind: "bearer".into(),
             compat_options: json!({"includeUsage": true}),
             enabled: true,
+        }
+    }
+
+    #[test]
+    fn openai_keyless_configuration_requires_a_local_http_route() {
+        for protocol in ["openai_chat_completions", "openai_responses"] {
+            let mut write = openai_write();
+            write.protocol = protocol.into();
+            write.compat_options = json!({});
+            write.auth_kind = "none".into();
+            assert!(validate_provider_write(write.clone()).is_err());
+            write.connection_kind = "local".into();
+            write.base_url = "http://192.168.10.101:8080/v1/".into();
+            assert_eq!(
+                validate_provider_write(write.clone()).unwrap().base_url,
+                "http://192.168.10.101:8080/v1"
+            );
+            write.auth_kind = "bearer".into();
+            assert!(validate_provider_write(write).is_ok());
         }
     }
 

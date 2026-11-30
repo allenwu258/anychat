@@ -102,8 +102,10 @@ pub(crate) fn normalize_base_url(
         "local" => {
             if parsed.scheme() != "http"
                 || parsed.host().is_none_or(|host| match host {
-                    url::Host::Ipv4(address) => !address.is_loopback(),
-                    url::Host::Ipv6(address) => !address.is_loopback(),
+                    url::Host::Ipv4(address) => !(address.is_loopback() || address.is_private()),
+                    url::Host::Ipv6(address) => {
+                        !(address.is_loopback() || address.is_unique_local())
+                    }
                     url::Host::Domain(_) => true,
                 })
             {
@@ -123,12 +125,11 @@ pub(crate) async fn validate_call_target(
     if call.connection_kind == "remote" && !call.remote_confirmed {
         return Err(TransportError::InvalidTarget);
     }
-    let parsed = Url::parse(&call.base_url).map_err(|_| TransportError::InvalidTarget)?;
+    let normalized = normalize_base_url(&call.base_url, &call.connection_kind)?;
     if call.connection_kind == "local" {
-        normalize_base_url(&call.base_url, "local")?;
         return Ok(None);
     }
-    normalize_base_url(&call.base_url, "remote")?;
+    let parsed = Url::parse(&normalized).map_err(|_| TransportError::InvalidTarget)?;
     let host = match parsed.host().ok_or(TransportError::InvalidTarget)? {
         url::Host::Ipv4(address) => return check_literal_address(address.into()),
         url::Host::Ipv6(address) => return check_literal_address(address.into()),
@@ -992,10 +993,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn local_targets_require_literal_loopback_and_remote_requires_https() {
-        assert!(normalize_base_url("http://127.0.0.1:11434/api", "local").is_ok());
-        assert!(normalize_base_url("http://localhost:11434/api", "local").is_err());
-        assert!(normalize_base_url("http://10.0.0.5/api", "local").is_err());
+    fn local_http_accepts_literal_loopback_and_private_ips() {
+        for host in [
+            "127.0.0.1",
+            "10.0.0.5",
+            "172.16.0.1",
+            "192.168.10.101",
+            "[::1]",
+            "[fd00::1]",
+        ] {
+            let endpoint = format!("http://{host}:8080/gateway/v1");
+            assert_eq!(
+                normalize_base_url(&format!("{endpoint}/"), "local").unwrap(),
+                endpoint
+            );
+            assert!(normalize_base_url(&endpoint, "remote").is_err());
+        }
+        for host in [
+            "localhost",
+            "model.lan",
+            "172.32.0.1",
+            "8.8.8.8",
+            "169.254.169.254",
+            "0.0.0.0",
+            "[fe80::1]",
+        ] {
+            assert!(
+                normalize_base_url(&format!("http://{host}/v1"), "local").is_err(),
+                "{host}"
+            );
+        }
         assert!(normalize_base_url("https://provider.example/v1", "remote").is_ok());
         assert!(normalize_base_url("http://provider.example/v1", "remote").is_err());
     }

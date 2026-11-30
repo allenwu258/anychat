@@ -361,22 +361,21 @@ fn launch_desktop(
     app_data: &std::path::Path,
     workspace: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let executable_name = if cfg!(windows) {
-        "anychat-desktop.exe"
-    } else {
-        "anychat-desktop"
-    };
-    let executable = env::current_exe()?
+    let current = env::current_exe()?;
+    let directory = current
         .parent()
-        .ok_or("Launcher executable has no parent directory")?
-        .join(executable_name);
-    if !executable.is_file() {
-        return Err(format!(
-            "desktop application was not found beside the Launcher: {}",
-            executable.display()
-        )
-        .into());
-    }
+        .ok_or("Launcher executable has no parent directory")?;
+    let executable = ["anychat", "anychat-desktop"]
+        .map(|name| directory.join(format!("{name}{}", env::consts::EXE_SUFFIX)))
+        .into_iter()
+        .find(|path| path.is_file())
+        .ok_or_else(|| {
+            format!(
+                "同目录下找不到桌面程序 anychat{}（{}）",
+                env::consts::EXE_SUFFIX,
+                directory.display()
+            )
+        })?;
     Command::new(executable)
         .arg("--workspace")
         .arg(workspace)

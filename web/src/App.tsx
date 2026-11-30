@@ -965,7 +965,7 @@ function App() {
             <button type="button" className="text-button" disabled={draft.saving || busy} onClick={overwrite}>用当前输入覆盖</button>
           </div> : draft.error ? <div className="draft-notice" role="alert"><span>{draft.error}</span><button type="button" className="text-button" onClick={retry}>重试</button></div> :
             <p className="composer-caption" role="status">{draft.saving ? '正在保存草稿…' : message && draft.saved?.body === message ? '草稿已保存' : ''}</p>)}
-          {!selectedConversation?.archived && <p className="composer-caption">{selectedModel ? (selectedModel.connectionKind === 'remote' ? '本轮输入和选中的历史问答将发送至远程 Provider' : '本机 Provider') + (selectedModel.chatMode === 'manual_unverified' ? ' · 模型尚未验证' : '') : '选择可用模型后即可发送'}</p>}
+          {!selectedConversation?.archived && <p className="composer-caption">{selectedModel ? (selectedModel.connectionKind === 'remote' ? '本轮输入和选中的历史问答将发送至远程 Provider' : '本轮输入和选中的历史问答将发送至本机或局域网 Provider') + (selectedModel.chatMode === 'manual_unverified' ? ' · 模型尚未验证' : '') : '选择可用模型后即可发送'}</p>}
         </div>
       </section>
     </main>
