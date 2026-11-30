@@ -878,6 +878,7 @@ mod tests {
         assert!(events.contains("event: snapshot"));
         assert!(events.contains("event: delta"));
         assert!(events.contains("event: terminal"));
+        assert!(events.contains("\"reasoning\""));
 
         let turns = raw_http(
             origin,
@@ -890,6 +891,7 @@ mod tests {
         assert!(turns.starts_with("HTTP/1.1 200"));
         assert!(turns.contains("验证任务流式提交"));
         assert!(turns.contains("succeeded"));
+        assert!(!turns.contains("本地模拟思考。"));
         let meta = raw_http(
             origin,
             "GET",
@@ -1403,7 +1405,7 @@ mod tests {
             ("X-Workspace-Epoch", epoch),
         ];
         let backup = raw_http(origin, "GET", "/api/v1/backup", &headers, "").await;
-        assert!(backup.contains("attachment; filename=\"anychat-workspace-v1.json\""));
+        assert!(backup.contains("attachment; filename=\"anychat-workspace-v2.json\""));
         let preview = parse(
             &raw_http(
                 origin,

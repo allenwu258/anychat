@@ -43,7 +43,7 @@ export function WorkspaceBackup({ epoch, onClose, onRestored }: {
     setError('');
     setBusy('download');
     try {
-      await saveDownload(await apiResponse('/api/v1/backup', epoch), 'anychat-workspace-v1.json');
+      await saveDownload(await apiResponse('/api/v1/backup', epoch), 'anychat-workspace-v2.json');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '无法下载工作区备份。');
     } finally {

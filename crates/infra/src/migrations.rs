@@ -31,18 +31,37 @@ pub(super) async fn run(
     .fetch_one(&mut *connection)
     .await?;
     let applied = if has_history {
+        if let Some(version) = connection.dirty_version().await? {
+            return Err(sqlx::migrate::MigrateError::Dirty(version).into());
+        }
         connection.list_applied_migrations().await?
     } else {
         Vec::new()
     };
-    let pending = migrator
+    let expected: Vec<_> = migrator
         .iter()
         .filter(|migration| !migration.migration_type.is_down_migration())
-        .any(|migration| {
-            !applied
-                .iter()
-                .any(|entry| entry.version == migration.version)
+        .map(|migration| migration.version)
+        .collect();
+    let supported = expected.last().copied().unwrap_or(0);
+    if let Some(entry) = applied.last().filter(|entry| entry.version > supported) {
+        return Err(InfrastructureError::NewerWorkspaceSchema {
+            found: entry.version,
+            supported,
+            workspace: workspace.to_path_buf(),
         });
+    }
+    if (has_data && !has_history)
+        || !applied
+            .iter()
+            .map(|entry| entry.version)
+            .eq(expected.iter().copied().take(applied.len()))
+    {
+        return Err(InfrastructureError::InvalidMigrationHistory(
+            workspace.to_path_buf(),
+        ));
+    }
+    let pending = applied.len() < expected.len();
     let backup = if has_data && pending {
         let previous = applied.iter().map(|entry| entry.version).max().unwrap_or(0);
         Some(save_upgrade_backup(pool, workspace, previous).await?)

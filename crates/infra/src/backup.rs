@@ -114,7 +114,8 @@ impl BackupService for Infrastructure {
             .tempdir()
             .map_err(storage)?;
         let path = directory.path().join("validated.sqlite3");
-        let counts = prepare_restore(&path, file, self.workspace_info().id).await?;
+        let (format_version, counts) =
+            prepare_restore(&path, file, self.workspace_info().id).await?;
         let (epoch, data_version) =
             workspace_watermark(&mut *self.pool.acquire().await.map_err(storage)?).await?;
         if owner.epoch != epoch {
@@ -149,7 +150,7 @@ impl BackupService for Infrastructure {
         });
         Ok(RestorePreview {
             restore_id,
-            format_version: BACKUP_FORMAT_VERSION,
+            format_version,
             counts,
             workspace_data_version: data_version,
             expires_at,
@@ -339,7 +340,7 @@ async fn prepare_restore(
     path: &std::path::Path,
     file: std::fs::File,
     workspace: Uuid,
-) -> Result<BackupCounts, BackupError> {
+) -> Result<(u32, BackupCounts), BackupError> {
     let options = SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(true)
@@ -356,7 +357,7 @@ async fn import_records(
     connection: &mut SqliteConnection,
     file: std::fs::File,
     workspace: Uuid,
-) -> Result<BackupCounts, BackupError> {
+) -> Result<(u32, BackupCounts), BackupError> {
     MIGRATOR
         .run_direct(&mut *connection)
         .await
@@ -388,23 +389,26 @@ async fn import_records(
             .map_err(import_error)?;
         counts[index] += 1;
     }
-    parser.await.map_err(storage)??;
+    let format_version = parser.await.map_err(storage)??;
     check_foreign_keys(&mut transaction).await?;
     validate_relationships(&mut transaction).await?;
     transaction.commit().await.map_err(import_error)?;
     let [_, providers, models, assistant_presets, folders, conversations, drafts, turns, runs, run_context_items] =
         counts;
-    Ok(BackupCounts {
-        providers,
-        models,
-        assistant_presets,
-        folders,
-        conversations,
-        drafts,
-        turns,
-        runs,
-        run_context_items,
-    })
+    Ok((
+        format_version,
+        BackupCounts {
+            providers,
+            models,
+            assistant_presets,
+            folders,
+            conversations,
+            drafts,
+            turns,
+            runs,
+            run_context_items,
+        },
+    ))
 }
 
 async fn validate_relationships(connection: &mut SqliteConnection) -> Result<(), BackupError> {

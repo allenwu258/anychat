@@ -6,7 +6,8 @@
   "scripts": {
     "build": "tsc --noEmit && vite build",
     "check": "tsc --noEmit",
-    "dev": "vite"
+    "dev": "vite",
+    "check:renderer-prototype": "node prototypes/check-renderer.mjs"
   },
   "dependencies": {
     "@vitejs/plugin-react": "^5.0.4",
@@ -16,8 +17,13 @@
     "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
+    "@mermanjs/web-render": "0.9.2",
     "@types/react": "^19.1.10",
     "@types/react-dom": "^19.1.7",
+    "micromark": "^4.0.3",
+    "playwright-core": "^1.65.1",
+    "shiki": "^4.6.0",
+    "streamdown": "^2.8.1",
     "typescript": "^5.9.2",
     "vite": "^7.1.3"
   }

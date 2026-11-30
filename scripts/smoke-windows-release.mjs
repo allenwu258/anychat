@@ -3,7 +3,6 @@ import { spawn, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
-import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -94,50 +93,32 @@ async function service() {
 }
 
 async function recoverAfterCrash(serviceBeforeCrash, conversation) {
-  const upstream = createServer(async (request, response) => {
-    for await (const _ of request) { /* Drain the request before replying. */ }
-    response.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
-    response.write(JSON.stringify({ message: { content: '已经提交的片段' }, done: false }) + '\n');
+  const { request } = serviceBeforeCrash;
+  const accepted = await request('/conversations/' + conversation.id + '/runs', 'POST', {
+    kind: 'send', text: '模拟进程意外退出'.repeat(100), clientRequestId: randomUUID(),
+    expectedConversationVersion: conversation.version,
   });
-  upstream.listen(0, '127.0.0.1');
-  await once(upstream, 'listening');
-  try {
-    const { request } = serviceBeforeCrash;
-    const provider = await request('/providers', 'POST', {
-      name: '本机发布测试', protocol: 'ollama_chat', connectionKind: 'local', authKind: 'none',
-      baseUrl: `http://127.0.0.1:${upstream.address().port}/api`, compatOptions: {},
-    });
-    const model = await request(`/providers/${provider.id}/models`, 'POST', {
-      expectedProviderVersion: provider.version, upstreamId: 'fixture:latest', displayName: 'Fixture',
-    });
-    const route = (await request('/chat-options')).models.find((value) => value.id === model.id);
-    const accepted = await request(`/conversations/${conversation.id}/runs`, 'POST', {
-      kind: 'send', text: '模拟进程意外退出', clientRequestId: randomUUID(),
-      modelId: model.id, expectedConversationVersion: conversation.version,
-      expectedModelRouteRevision: route.modelRouteRevision, expectedProviderRevision: route.providerRevision,
-    });
-    const path = '/runs/' + accepted.runId;
-    let observed;
-    const deadline = performance.now() + 5000;
-    do {
-      observed = await request(path);
-      if (observed.text === '已经提交的片段') break;
-      assert(['queued', 'running'].includes(observed.state), JSON.stringify(observed));
-      await delay(20);
-    } while (performance.now() < deadline);
-    assert.equal(observed.text, '已经提交的片段');
-    assert.equal(observed.state, 'running');
-    serviceBeforeCrash.child.kill();
-    await serviceBeforeCrash.exited;
-    const recovered = await service();
-    const run = await recovered.request(path);
-    assert.equal(run.state, 'interrupted');
-    assert.equal(run.text, observed.text);
-    await recovered.stop();
-  } finally {
-    upstream.closeAllConnections();
-    upstream.close();
-  }
+  const runPath = '/runs/' + accepted.runId;
+  let observed;
+  const deadline = performance.now() + 5000;
+  do {
+    observed = await request(runPath);
+    if (observed.text) break;
+    assert(['queued', 'running'].includes(observed.state), JSON.stringify(observed));
+    await delay(20);
+  } while (performance.now() < deadline);
+  assert(observed.text);
+  assert.equal(observed.state, 'running');
+  assert.equal(observed.reasoning.text, '本地模拟思考。');
+  assert(observed.reasoning.endedAt >= observed.reasoning.startedAt);
+  serviceBeforeCrash.child.kill();
+  await serviceBeforeCrash.exited;
+  const recovered = await service();
+  const run = await recovered.request(runPath);
+  assert.equal(run.state, 'interrupted');
+  assert.equal(run.text, '');
+  assert.deepEqual(run.reasoning, observed.reasoning);
+  await recovered.stop();
 }
 
 async function benchmark() {
@@ -169,7 +150,7 @@ async function benchmark() {
         requestKind: 'send', requestDigest: '0'.repeat(64), state: 'succeeded', dispatchState: 'response_observed',
         revision: 1, body, modelId: null, providerId: null, preparedCall: {}, systemPrompt: '', inputPlan: {},
         finishReason: 'stop', errorCode: null, usage: null, firstFragmentAt: time, startedAt: time, finishedAt: time,
-        ...sharedTimes };
+        reasoning: null, ...sharedTimes };
       workspace.runs.push(firstRun, { ...firstRun, id: randomUUID(), attemptNo: 2, clientRequestId: randomUUID(),
         requestKind: 'regenerate', body: body + '补充说明。' });
     }
@@ -250,7 +231,7 @@ try {
   const conversation = await first.request('/conversations', 'POST', { title: '发布验收会话' });
   await first.request(`/conversations/${conversation.id}/draft`, 'PUT', { expectedVersion: 0, body: '跨模式草稿' });
   const before = await first.request('/backup');
-  assert.equal(before.formatVersion, 1);
+  assert.equal(before.formatVersion, 2);
   assert.equal(before.workspace.drafts[0].body, '跨模式草稿');
   const conflict = startLauncher(args);
   assert.equal(await conflict.exited, 1);
@@ -271,7 +252,7 @@ try {
   assert.equal(hits.items[0].conversationId, conversation.id);
   tests.push('workspace reopening keeps draft, identity and search projection');
   await recoverAfterCrash(reopened, conversation);
-  tests.push('forced exit preserves committed stream text and recovers an interrupted run');
+  tests.push('forced exit preserves checkpointed reasoning and recovers an interrupted run');
   const performance = options.includes('--performance') ? await benchmark() : undefined;
   console.log(JSON.stringify({ tests, serviceStartupMs: [first.startMs, reopened.startMs],
     desktop: options.includes('--desktop'), performance }));

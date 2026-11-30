@@ -1,11 +1,14 @@
-use std::{fmt, io::BufReader};
+use std::{
+    fmt,
+    io::{BufReader, Seek},
+};
 
 use anychat_core::{
     BackupError, ContextPlan, GenerationParams, ProviderWrite, RunUsage, BACKUP_FORMAT_VERSION,
 };
 use serde::{
     de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor},
-    Deserializer,
+    Deserialize, Deserializer,
 };
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
@@ -143,7 +146,7 @@ pub(super) static TABLES: &[Table] = &[
             finishReason: Text => finish_reason [nullable true], errorCode: Text => error_code [nullable true],
             usage: Object => usage_json [nullable true], firstFragmentAt: Number => first_fragment_at [nullable true],
             createdAt: Number => created_at, updatedAt: Number => updated_at, startedAt: Number => started_at [nullable true],
-            finishedAt: Number => finished_at,
+            finishedAt: Number => finished_at, reasoning: Object [nullable true],
         ],
     },
     Table {
@@ -331,41 +334,61 @@ fn validate_run(row: &Map<String, Value>) -> bool {
                             && plan.projection_version == 1
                     },
                 )))
+        && (row["reasoning"].is_null()
+            || (row["reasoning"].get("endedAt").is_some()
+                && row["reasoning"].get("answerStartedAt").is_some()
+                && serde_json::from_value::<crate::runs::StoredReasoning>(
+                    row["reasoning"].clone(),
+                )
+                .is_ok_and(|reasoning| reasoning.is_valid())))
         && (row["usage"].is_null()
             || serde_json::from_value::<RunUsage>(row["usage"].clone()).is_ok())
 }
 
 pub(super) struct Record(pub usize, pub String);
 
-pub(super) fn read(file: std::fs::File, sender: mpsc::Sender<Record>) -> Result<(), BackupError> {
-    let mut parser = serde_json::Deserializer::from_reader(BufReader::new(file));
-    let mut unsupported = false;
-    let result = (&mut parser)
-        .deserialize_map(BackupVisitor {
-            sender: &sender,
-            unsupported: &mut unsupported,
-        })
-        .and_then(|()| parser.end());
-    result.map_err(|error| {
-        if unsupported {
-            BackupError::UnsupportedFormat
-        } else if error.is_io() {
+pub(super) fn read(
+    mut file: std::fs::File,
+    sender: mpsc::Sender<Record>,
+) -> Result<u32, BackupError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Header {
+        format_version: u32,
+    }
+
+    let parse_error = |error: serde_json::Error| {
+        if error.is_io() {
             storage(error)
         } else {
             BackupError::Invalid(error.to_string())
         }
-    })
+    };
+    // Parse the version independently of the top-level field order without buffering the workspace.
+    let header: Header = serde_json::from_reader(BufReader::new(&mut file)).map_err(parse_error)?;
+    if !matches!(header.format_version, 1 | BACKUP_FORMAT_VERSION) {
+        return Err(BackupError::UnsupportedFormat);
+    }
+    file.rewind().map_err(storage)?;
+    let mut parser = serde_json::Deserializer::from_reader(BufReader::new(file));
+    let result = (&mut parser)
+        .deserialize_map(BackupVisitor {
+            sender: &sender,
+            version: header.format_version,
+        })
+        .and_then(|()| parser.end());
+    result.map(|()| header.format_version).map_err(parse_error)
 }
 
 struct BackupVisitor<'a> {
     sender: &'a mpsc::Sender<Record>,
-    unsupported: &'a mut bool,
+    version: u32,
 }
 
 impl<'de> Visitor<'de> for BackupVisitor<'_> {
     type Value = ();
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a v1 backup object")
+        f.write_str("a workspace backup object")
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         let (mut version, mut exported, mut workspace) = (false, false, false);
@@ -373,8 +396,7 @@ impl<'de> Visitor<'de> for BackupVisitor<'_> {
             match key.as_str() {
                 "formatVersion" if !version => {
                     version = true;
-                    if map.next_value::<u32>()? != BACKUP_FORMAT_VERSION {
-                        *self.unsupported = true;
+                    if map.next_value::<u32>()? != self.version {
                         return Err(de::Error::custom("unsupported formatVersion"));
                     }
                 }
@@ -386,7 +408,7 @@ impl<'de> Visitor<'de> for BackupVisitor<'_> {
                 }
                 "workspace" if !workspace => {
                     workspace = true;
-                    map.next_value_seed(WorkspaceVisitor(self.sender))?;
+                    map.next_value_seed(WorkspaceVisitor(self.sender, self.version))?;
                 }
                 _ => return Err(de::Error::custom("unknown or repeated backup field")),
             }
@@ -399,7 +421,7 @@ impl<'de> Visitor<'de> for BackupVisitor<'_> {
     }
 }
 
-struct WorkspaceVisitor<'a>(&'a mpsc::Sender<Record>);
+struct WorkspaceVisitor<'a>(&'a mpsc::Sender<Record>, u32);
 impl<'de> DeserializeSeed<'de> for WorkspaceVisitor<'_> {
     type Value = ();
     fn deserialize<D: de::Deserializer<'de>>(self, parser: D) -> Result<(), D::Error> {
@@ -424,6 +446,7 @@ impl<'de> Visitor<'de> for WorkspaceVisitor<'_> {
             let rows = Rows {
                 index,
                 sender: self.0,
+                version: self.1,
             };
             if key == "settings" {
                 rows.send(map.next_value::<Map<String, Value>>()?)?;
@@ -442,10 +465,18 @@ impl<'de> Visitor<'de> for WorkspaceVisitor<'_> {
 struct Rows<'a> {
     index: usize,
     sender: &'a mpsc::Sender<Record>,
+    version: u32,
 }
 impl Rows<'_> {
-    fn send<E: de::Error>(&self, value: Map<String, Value>) -> Result<(), E> {
-        TABLES[self.index].validate(&value).map_err(E::custom)?;
+    fn send<E: de::Error>(&self, mut value: Map<String, Value>) -> Result<(), E> {
+        let table = &TABLES[self.index];
+        if self.version == 1
+            && table.name == "runs"
+            && value.insert("reasoning".into(), Value::Null).is_some()
+        {
+            return Err(E::custom("unexpected reasoning field in v1 backup"));
+        }
+        table.validate(&value).map_err(E::custom)?;
         let json = serde_json::to_string(&value).map_err(E::custom)?;
         self.sender
             .blocking_send(Record(self.index, json))

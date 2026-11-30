@@ -134,10 +134,11 @@ impl Infrastructure {
         let mut remaining = PAGE_BYTES;
         let mut items = Vec::new();
         for id in ids.into_iter().take(limit) {
-            let snapshot = load_run_snapshot(&mut read, Uuid::parse_str(&id).map_err(storage)?)
-                .await
-                .map_err(storage)?
-                .ok_or(WorkspaceError::NotFound)?;
+            let snapshot =
+                load_run_snapshot(&mut read, Uuid::parse_str(&id).map_err(storage)?, false)
+                    .await
+                    .map_err(storage)?
+                    .ok_or(WorkspaceError::NotFound)?;
             if !include(&snapshot, items.is_empty(), &mut remaining)? {
                 has_more = true;
                 break;
@@ -163,7 +164,7 @@ async fn turn_with_answer(
     let (id, turn_no, user_text, selected, run_count, displayed) = row;
     let mut runs = Vec::with_capacity(1);
     if let Some(id) = displayed {
-        let snapshot = load_run_snapshot(connection, Uuid::parse_str(&id).map_err(storage)?)
+        let snapshot = load_run_snapshot(connection, Uuid::parse_str(&id).map_err(storage)?, false)
             .await
             .map_err(storage)?;
         runs.extend(snapshot);

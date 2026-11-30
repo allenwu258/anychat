@@ -130,6 +130,9 @@ pub struct AcceptedRun {
     pub revision: i64,
 }
 
+mod run_output;
+pub use run_output::{ReasoningKind, RunOutputMeta, RunReasoning, MAX_REASONING_BYTES};
+
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RunSnapshot {
@@ -141,6 +144,8 @@ pub struct RunSnapshot {
     pub dispatch_state: String,
     pub revision: i64,
     pub text: String,
+    #[serde(default, flatten)]
+    pub output: RunOutputMeta,
     pub error_code: Option<String>,
     pub finish_reason: Option<String>,
     pub usage: Option<RunUsage>,
@@ -192,10 +197,13 @@ pub struct RunEvent {
 pub enum RunEventKind {
     Delta {
         text_delta: String,
+        reasoning_delta: Option<String>,
+        output: RunOutputMeta,
     },
     State {
         state: String,
         dispatch_state: String,
+        output: RunOutputMeta,
     },
     Terminal {
         snapshot: Box<RunSnapshot>,

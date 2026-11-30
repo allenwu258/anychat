@@ -287,19 +287,38 @@ impl SearchService for Infrastructure {
                 .map_err(storage)?
                 .ok_or(WorkspaceError::NotFound)?;
         let filename = export_filename(&title);
+        // Take one active answer snapshot before starting the export stream.
+        let active = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM runs WHERE conversation_id = ? AND state = 'running'",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&mut *read)
+        .await
+        .map_err(storage)?;
+        let active = active
+            .and_then(|id| Uuid::parse_str(&id).ok())
+            .and_then(|id| {
+                self.run_output
+                    .lock()
+                    .expect("active output registry")
+                    .get(&id)
+                    .filter(|output| !output.text.is_empty())
+                    .map(|output| (id.to_string(), output.text.clone()))
+            });
         let stream = async_stream::try_stream! {
+            let active_id = active.as_ref().map(|(id, _)| id.as_str());
             yield format!("# {}\n\n", markdown_heading(&title));
             let mut rows = sqlx::query_as::<_, ExportTurn>(
-                "SELECT t.turn_no,t.user_text,r.state,
+                "SELECT t.turn_no,t.user_text,r.state,r.id,
                     COALESCE(r.body,(SELECT group_concat(text_delta,'' ORDER BY revision) FROM run_chunks WHERE run_id=r.id)),
                     r.finish_reason
                  FROM turns t LEFT JOIN runs r ON r.id = COALESCE(t.selected_run_id,
                     (SELECT a.id FROM runs a WHERE a.turn_id=t.id AND
-                      (a.body <> '' OR EXISTS(SELECT 1 FROM run_chunks WHERE run_id=a.id)) ORDER BY a.attempt_no DESC LIMIT 1),
+                      (a.body <> '' OR a.id = ? OR EXISTS(SELECT 1 FROM run_chunks WHERE run_id=a.id)) ORDER BY a.attempt_no DESC LIMIT 1),
                     (SELECT a.id FROM runs a WHERE a.turn_id=t.id ORDER BY a.attempt_no DESC LIMIT 1))
                  WHERE t.conversation_id=? ORDER BY t.turn_no"
-            ).bind(id.to_string()).fetch(&mut *read);
-            while let Some((number, user, state, answer, finish)) = rows.try_next().await.map_err(storage)? {
+            ).bind(active_id).bind(id.to_string()).fetch(&mut *read);
+            while let Some((number, user, state, run_id, answer, finish)) = rows.try_next().await.map_err(storage)? {
                 yield format!("## 第 {number} 轮\n\n### 用户\n\n{}", literal_markdown(&user));
                 if let Some(state) = state {
                     let status = match (state.as_str(), finish.as_deref()) {
@@ -311,6 +330,10 @@ impl SearchService for Infrastructure {
                         _ => Some("导出时生成尚未完成"),
                     };
                     let marker = status.map(|label| format!("> {label}\n\n")).unwrap_or_default();
+                    let answer = active.as_ref()
+                        .filter(|(id, _)| Some(id) == run_id.as_ref())
+                        .map(|(_, text)| text.as_str())
+                        .or(answer.as_deref());
                     let body = answer.filter(|answer| !answer.is_empty()).map_or_else(String::new, |answer| format!("{answer}\n\n"));
                     yield format!("### 助手\n\n{marker}{body}");
                 }
@@ -326,7 +349,14 @@ impl SearchService for Infrastructure {
     }
 }
 
-type ExportTurn = (i64, String, Option<String>, Option<String>, Option<String>);
+type ExportTurn = (
+    i64,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
 fn optional_uuid(id: Option<String>) -> Result<Option<Uuid>, WorkspaceError> {
     id.as_deref()

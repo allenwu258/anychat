@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncRead;
 use uuid::Uuid;
 
-pub const BACKUP_FORMAT_VERSION: u32 = 1;
+pub const BACKUP_FORMAT_VERSION: u32 = 2;
 pub const BACKUP_MAX_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]

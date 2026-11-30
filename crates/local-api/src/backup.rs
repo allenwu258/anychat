@@ -42,7 +42,7 @@ pub(super) async fn export(State(context): State<ApiContext>) -> Result<Response
     );
     response.headers_mut().insert(
         header::CONTENT_DISPOSITION,
-        HeaderValue::from_static("attachment; filename=\"anychat-workspace-v1.json\""),
+        HeaderValue::from_static("attachment; filename=\"anychat-workspace-v2.json\""),
     );
     response
         .headers_mut()

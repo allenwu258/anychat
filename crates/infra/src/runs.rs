@@ -1,3 +1,7 @@
+mod output;
+
+pub(crate) use output::{ActiveOutput, StoredReasoning};
+
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -5,8 +9,9 @@ use std::{
 
 use anychat_core::{
     plan_context, AnswerSelection, ContextCandidate, ContextHistory, ContextItem, ContextPlan,
-    ConversationContext, ConversationContextUpdate, GenerationParams, RunContext, RunError,
-    RunEvent, RunEventKind, RunRequest, RunService, RunSnapshot, RunUsage, SelectedAnswer,
+    ConversationContext, ConversationContextUpdate, GenerationParams, ReasoningKind, RunContext,
+    RunError, RunEvent, RunEventKind, RunOutputMeta, RunRequest, RunService, RunSnapshot, RunUsage,
+    SelectedAnswer,
 };
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
@@ -721,7 +726,20 @@ impl Infrastructure {
             "这是 AnyChat 模拟助手的回复。我收到了你的问题：\n\n{}\n\n这是本地模拟生成结果，用于验证任务持久化、停止和实时观察流程。",
             input.current_user
         );
-        let mut current_revision = revision;
+        let mut current_revision = match self.append_reasoning_chunk(
+            run_id,
+            revision,
+            ReasoningKind::Thinking,
+            "本地模拟思考。",
+        ) {
+            Ok(revision) => revision,
+            Err(_) => {
+                let _ = self
+                    .finish_run(run_id, "failed", None, Some("RUN_STATE_CHANGED"))
+                    .await;
+                return;
+            }
+        };
         for chunk in response.chars().collect::<Vec<_>>().chunks(12) {
             if control.token.is_cancelled() {
                 self.finish_cancelled_run(run_id, &control).await;
@@ -795,6 +813,17 @@ impl Infrastructure {
             .await
             .map_err(run_storage_error)?;
         transaction.commit().await.map_err(run_storage_error)?;
+        self.run_output
+            .lock()
+            .expect("active output registry")
+            .insert(
+                run_id,
+                ActiveOutput {
+                    revision: next_revision,
+                    saved_revision: next_revision,
+                    ..Default::default()
+                },
+            );
         self.publish_run_event(RunEvent {
             epoch: self.workspace_info().epoch,
             run_id,
@@ -803,6 +832,7 @@ impl Infrastructure {
             kind: RunEventKind::State {
                 state: "running".into(),
                 dispatch_state: "attempted".into(),
+                output: RunOutputMeta::default(),
             },
         });
         Ok(Some(next_revision))
@@ -822,6 +852,15 @@ impl Infrastructure {
         if result.rows_affected() == 0 {
             return Ok(None);
         }
+        if let Some(active) = self
+            .run_output
+            .lock()
+            .expect("active output registry")
+            .get_mut(&run_id)
+        {
+            active.revision = revision + 1;
+            active.saved_revision = active.revision;
+        }
         self.publish_run_event(RunEvent {
             epoch: self.workspace_info().epoch,
             run_id,
@@ -830,6 +869,7 @@ impl Infrastructure {
             kind: RunEventKind::State {
                 state: "running".into(),
                 dispatch_state: "response_observed".into(),
+                output: RunOutputMeta::default(),
             },
         });
         Ok(Some(revision + 1))
@@ -874,52 +914,148 @@ impl Infrastructure {
         expected_revision: i64,
         text_delta: &str,
     ) -> Result<Option<i64>, RunError> {
-        let mut transaction = self.begin_write().await.map_err(run_storage_error)?;
-        let current =
-            sqlx::query_as::<_, (String, i64)>("SELECT state, revision FROM runs WHERE id = ?")
-                .bind(run_id.to_string())
-                .fetch_optional(transaction.connection())
-                .await
-                .map_err(run_storage_error)?;
-        let Some((state, revision)) = current else {
-            return Err(RunError::NotFound);
+        let now = unix_time_millis().map_err(run_storage_error)?;
+        let checkpoint = {
+            let mut outputs = self.run_output.lock().expect("active output registry");
+            let Some(active) = outputs
+                .get_mut(&run_id)
+                .filter(|active| active.revision == expected_revision)
+            else {
+                return Ok(None);
+            };
+            if active.answer_started_at.is_none() && !text_delta.trim().is_empty() {
+                active
+                    .reasoning
+                    .as_ref()
+                    .filter(|_| !active.reasoning_saved)
+                    .map(|reasoning| {
+                        let mut reasoning = reasoning.clone();
+                        reasoning
+                            .ended_at
+                            .get_or_insert(now.max(reasoning.started_at));
+                        reasoning.answer_started_at = Some(now);
+                        (
+                            active.saved_revision,
+                            active.first_fragment_at.unwrap_or(now),
+                            reasoning,
+                        )
+                    })
+            } else {
+                None
+            }
         };
-        if state != "running" || revision != expected_revision {
-            transaction.rollback().await.map_err(run_storage_error)?;
-            return Ok(None);
+        if let Some((saved_revision, first_fragment_at, reasoning)) = &checkpoint {
+            self.persist_reasoning(
+                run_id,
+                *saved_revision,
+                expected_revision,
+                Some(*first_fragment_at),
+                reasoning,
+            )
+            .await?;
         }
-        let next_revision = revision + 1;
-        let now = unix_time_millis().map_err(|error| RunError::Storage(error.to_string()))?;
-        sqlx::query(
-            "INSERT INTO run_chunks (run_id, revision, text_delta, created_at) VALUES (?, ?, ?, ?)",
-        )
-        .bind(run_id.to_string())
-        .bind(next_revision)
-        .bind(text_delta)
-        .bind(now)
-        .execute(transaction.connection())
-        .await
-        .map_err(run_storage_error)?;
-        sqlx::query("UPDATE runs SET revision = ?, first_fragment_at = COALESCE(first_fragment_at, ?), updated_at = ? WHERE id = ? AND state = 'running' AND revision = ?")
-            .bind(next_revision)
-            .bind(now)
-            .bind(now)
-            .bind(run_id.to_string())
-            .bind(revision)
-            .execute(transaction.connection())
-            .await
-            .map_err(run_storage_error)?;
-        transaction.commit().await.map_err(run_storage_error)?;
+        let next_revision = expected_revision + 1;
+        let output = {
+            let mut outputs = self.run_output.lock().expect("active output registry");
+            let Some(active) = outputs
+                .get_mut(&run_id)
+                .filter(|active| active.revision == expected_revision)
+            else {
+                return Ok(None);
+            };
+            active.first_fragment_at.get_or_insert(now);
+            if !text_delta.trim().is_empty() && active.answer_started_at.is_none() {
+                active.answer_started_at = Some(now);
+                if let Some(reasoning) = &mut active.reasoning {
+                    reasoning
+                        .ended_at
+                        .get_or_insert(now.max(reasoning.started_at));
+                    reasoning.answer_started_at = Some(now);
+                }
+            }
+            if checkpoint.is_some() {
+                active.reasoning_saved = true;
+                active.saved_revision = expected_revision;
+            }
+            active.text.push_str(text_delta);
+            active.revision = next_revision;
+            active.metadata(false)
+        };
         self.publish_run_event(RunEvent {
             epoch: self.workspace_info().epoch,
             run_id,
-            base_revision: revision,
+            base_revision: expected_revision,
             revision: next_revision,
             kind: RunEventKind::Delta {
                 text_delta: text_delta.to_owned(),
+                reasoning_delta: None,
+                output,
             },
         });
         Ok(Some(next_revision))
+    }
+
+    fn append_reasoning_chunk(
+        &self,
+        run_id: Uuid,
+        expected_revision: i64,
+        kind: ReasoningKind,
+        text: &str,
+    ) -> Result<i64, RunError> {
+        let now = unix_time_millis().map_err(run_storage_error)?;
+        let (revision, delta, output) = {
+            let mut outputs = self.run_output.lock().expect("active output registry");
+            let active = outputs
+                .get_mut(&run_id)
+                .filter(|active| active.revision == expected_revision)
+                .ok_or(RunError::NotFound)?;
+            let was_truncated = active
+                .reasoning
+                .as_ref()
+                .is_some_and(|reasoning| reasoning.truncated);
+            let delta = active.append_reasoning(kind, text, now);
+            let truncated = active
+                .reasoning
+                .as_ref()
+                .is_some_and(|reasoning| reasoning.truncated);
+            if delta.is_empty() && was_truncated == truncated {
+                return Ok(active.revision);
+            }
+            active.revision += 1;
+            (active.revision, delta, active.metadata(false))
+        };
+        self.publish_run_event(RunEvent {
+            epoch: self.workspace_info().epoch,
+            run_id,
+            base_revision: expected_revision,
+            revision,
+            kind: RunEventKind::Delta {
+                text_delta: String::new(),
+                reasoning_delta: Some(delta),
+                output,
+            },
+        });
+        Ok(revision)
+    }
+
+    async fn persist_reasoning(
+        &self,
+        run_id: Uuid,
+        saved_revision: i64,
+        revision: i64,
+        first_fragment_at: Option<i64>,
+        reasoning: &StoredReasoning,
+    ) -> Result<(), RunError> {
+        let json = serde_json::to_string(reasoning).map_err(run_storage_error)?;
+        let mut transaction = self.begin_write().await.map_err(run_storage_error)?;
+        let result = sqlx::query("UPDATE runs SET reasoning = ?, first_fragment_at = COALESCE(first_fragment_at, ?), revision = ?, updated_at = ? WHERE id = ? AND state = 'running' AND revision = ?")
+            .bind(json).bind(first_fragment_at).bind(revision)
+            .bind(unix_time_millis().map_err(run_storage_error)?).bind(run_id.to_string())
+            .bind(saved_revision).execute(transaction.connection()).await.map_err(run_storage_error)?;
+        if result.rows_affected() != 1 {
+            return Err(RunError::NotFound);
+        }
+        transaction.commit().await.map_err(run_storage_error)
     }
 
     async fn finish_run(
@@ -930,23 +1066,34 @@ impl Infrastructure {
         error_code: Option<&str>,
     ) -> Result<RunSnapshot, RunError> {
         let mut transaction = self.begin_write().await.map_err(run_storage_error)?;
-        let current = load_run_snapshot(transaction.connection(), run_id)
+        let current = load_run_snapshot(transaction.connection(), run_id, false)
             .await
             .map_err(run_storage_error)?
             .ok_or(RunError::NotFound)?;
         if is_terminal(&current.state) {
             transaction.commit().await.map_err(run_storage_error)?;
-            return Ok(current);
+            return self.read_persisted_snapshot(run_id).await;
         }
-        let chunks = sqlx::query_scalar::<_, String>(
-            "SELECT text_delta FROM run_chunks WHERE run_id = ? ORDER BY revision",
-        )
-        .bind(run_id.to_string())
-        .fetch_all(transaction.connection())
-        .await
-        .map_err(run_storage_error)?;
-        let body = chunks.concat();
-        let next_revision = current.revision + 1;
+        let active = self
+            .run_output
+            .lock()
+            .expect("active output registry")
+            .get(&run_id)
+            .cloned();
+        let body = active
+            .as_ref()
+            .map_or(current.text, |output| output.text.clone());
+        let base_revision = active
+            .as_ref()
+            .map_or(current.revision, |output| output.revision);
+        let first_fragment_at = active.as_ref().and_then(|output| output.first_fragment_at);
+        let reasoning = active
+            .as_ref()
+            .and_then(|output| output.reasoning.as_ref())
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(run_storage_error)?;
+        let next_revision = base_revision + 1;
         let now = unix_time_millis().map_err(|error| RunError::Storage(error.to_string()))?;
         let dispatch_state = if terminal_state == "succeeded" {
             "response_observed"
@@ -960,20 +1107,26 @@ impl Infrastructure {
             .map(serde_json::to_string)
             .transpose()
             .map_err(run_storage_error)?;
-        sqlx::query("UPDATE runs SET state = ?, dispatch_state = ?, revision = ?, body = ?, finish_reason = ?, usage_json = ?, error_code = ?, updated_at = ?, finished_at = ? WHERE id = ? AND state IN ('queued', 'running')")
+        let result = sqlx::query("UPDATE runs SET state = ?, dispatch_state = ?, revision = ?, body = ?, reasoning = COALESCE(?, reasoning), first_fragment_at = COALESCE(first_fragment_at, ?), finish_reason = ?, usage_json = ?, error_code = ?, updated_at = ?, finished_at = ? WHERE id = ? AND state IN ('queued', 'running') AND revision = ?")
             .bind(terminal_state)
             .bind(dispatch_state)
             .bind(next_revision)
             .bind(&body)
+            .bind(reasoning)
+            .bind(first_fragment_at)
             .bind(finish_reason)
             .bind(usage_json)
             .bind(error_code)
             .bind(now)
             .bind(now)
             .bind(run_id.to_string())
+            .bind(active.as_ref().map_or(current.revision, |output| output.saved_revision))
             .execute(transaction.connection())
             .await
             .map_err(run_storage_error)?;
+        if result.rows_affected() != 1 {
+            return Err(RunError::NotFound);
+        }
         sqlx::query("DELETE FROM run_chunks WHERE run_id = ?")
             .bind(run_id.to_string())
             .execute(transaction.connection())
@@ -1009,11 +1162,11 @@ impl Infrastructure {
             .await
             .map_err(run_storage_error)?;
         transaction.commit().await.map_err(run_storage_error)?;
-        let snapshot = self.get_run_snapshot(run_id).await?;
+        let snapshot = self.read_persisted_snapshot(run_id).await?;
         self.publish_run_event(RunEvent {
             epoch: self.workspace_info().epoch,
             run_id,
-            base_revision: current.revision,
+            base_revision,
             revision: next_revision,
             kind: RunEventKind::Terminal {
                 snapshot: Box::new(snapshot.clone()),
@@ -1027,12 +1180,51 @@ impl Infrastructure {
             .lock()
             .expect("run cancellation registry is available")
             .remove(&run_id);
+        self.run_output
+            .lock()
+            .expect("active output registry")
+            .remove(&run_id);
         Ok(snapshot)
     }
 
     async fn get_run_snapshot(&self, run_id: Uuid) -> Result<RunSnapshot, RunError> {
+        let mut snapshot = self.read_persisted_snapshot(run_id).await?;
+        if snapshot.state == "running" {
+            let active = self
+                .run_output
+                .lock()
+                .expect("active output registry")
+                .get(&run_id)
+                .cloned();
+            if let Some(active) = active.filter(|output| output.revision >= snapshot.revision) {
+                snapshot.output = active.metadata(true);
+                snapshot.revision = active.revision;
+                snapshot.text = active.text;
+            } else {
+                // A checkpoint or terminal commit can finish while the first read is open.
+                snapshot = self.read_persisted_snapshot(run_id).await?;
+                if snapshot.state == "running" {
+                    if let Some(active) = self
+                        .run_output
+                        .lock()
+                        .expect("active output registry")
+                        .get(&run_id)
+                        .filter(|output| output.revision >= snapshot.revision)
+                        .cloned()
+                    {
+                        snapshot.output = active.metadata(true);
+                        snapshot.revision = active.revision;
+                        snapshot.text = active.text;
+                    }
+                }
+            }
+        }
+        Ok(snapshot)
+    }
+
+    async fn read_persisted_snapshot(&self, run_id: Uuid) -> Result<RunSnapshot, RunError> {
         let mut transaction = self.pool.begin().await.map_err(run_storage_error)?;
-        let snapshot = load_run_snapshot(&mut transaction, run_id)
+        let snapshot = load_run_snapshot(&mut transaction, run_id, true)
             .await
             .map_err(run_storage_error)?
             .ok_or(RunError::NotFound)?;
@@ -1044,19 +1236,34 @@ impl Infrastructure {
 pub(crate) async fn load_run_snapshot(
     connection: &mut SqliteConnection,
     run_id: Uuid,
+    full: bool,
 ) -> Result<Option<RunSnapshot>, sqlx::Error> {
-    let row = sqlx::query("SELECT id, turn_id, conversation_id, attempt_no, state, dispatch_state, revision, body, error_code, created_at, started_at, finished_at, finish_reason, usage_json, json_extract(prepared_call_json, '$.modelName') AS model_name FROM runs WHERE id = ?")
+    let row = sqlx::query("SELECT id, turn_id, conversation_id, attempt_no, state, dispatch_state, revision, body, error_code, created_at, started_at, finished_at, finish_reason, usage_json, json_extract(prepared_call_json, '$.modelName') AS model_name, CASE WHEN ? THEN reasoning ELSE json_remove(reasoning, '$.text') END AS display_reasoning FROM runs WHERE id = ?")
+        .bind(full)
         .bind(run_id.to_string())
         .fetch_optional(&mut *connection)
         .await?;
     let Some(row) = row else { return Ok(None) };
-    let chunks = sqlx::query_scalar::<_, String>(
-        "SELECT text_delta FROM run_chunks WHERE run_id = ? ORDER BY revision",
-    )
-    .bind(run_id.to_string())
-    .fetch_all(&mut *connection)
-    .await?;
     let body: Option<String> = row.try_get(7)?;
+    let text = match body {
+        Some(body) => body,
+        None => sqlx::query_scalar::<_, String>(
+            "SELECT text_delta FROM run_chunks WHERE run_id = ? ORDER BY revision",
+        )
+        .bind(run_id.to_string())
+        .fetch_all(&mut *connection)
+        .await?
+        .concat(),
+    };
+    let output = row
+        .try_get::<Option<&str>, _>("display_reasoning")?
+        .map(serde_json::from_str::<ReasoningProjection>)
+        .transpose()
+        .map_err(|error| sqlx::Error::Decode(Box::new(error)))?
+        .map_or_else(RunOutputMeta::default, |projection| RunOutputMeta {
+            answer_started_at: projection.answer_started_at,
+            reasoning: Some(projection.reasoning),
+        });
     Ok(Some(RunSnapshot {
         run_id: Uuid::parse_str(&row.try_get::<String, _>(0)?)
             .map_err(|error| sqlx::Error::Decode(Box::new(error)))?,
@@ -1068,7 +1275,8 @@ pub(crate) async fn load_run_snapshot(
         state: row.try_get(4)?,
         dispatch_state: row.try_get(5)?,
         revision: row.try_get(6)?,
-        text: body.unwrap_or_else(|| chunks.concat()),
+        text,
+        output,
         error_code: row.try_get(8)?,
         finish_reason: row.try_get(12)?,
         usage: read_run_usage(&row)?,
@@ -1077,6 +1285,14 @@ pub(crate) async fn load_run_snapshot(
         started_at: row.try_get(10)?,
         finished_at: row.try_get(11)?,
     }))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReasoningProjection {
+    answer_started_at: Option<i64>,
+    #[serde(flatten)]
+    reasoning: anychat_core::RunReasoning,
 }
 
 fn read_run_usage(row: &sqlx::sqlite::SqliteRow) -> Result<Option<RunUsage>, sqlx::Error> {
@@ -1333,6 +1549,12 @@ mod tests {
         let terminal = wait_for_terminal(&service, accepted.run_id).await;
         assert_eq!(terminal.state, "succeeded");
         assert!(terminal.text.contains("本地模拟生成结果"));
+        let reasoning = terminal.output.reasoning.as_ref().unwrap();
+        assert_eq!(reasoning.text.as_deref(), Some("本地模拟思考。"));
+        assert!(reasoning
+            .ended_at
+            .is_some_and(|ended_at| ended_at >= reasoning.started_at));
+        assert!(!terminal.text.contains("本地模拟思考。"));
         assert!(terminal.finished_at.is_some());
         let run_count =
             sqlx::query_scalar::<_, i64>("SELECT count(*) FROM runs WHERE conversation_id = ?")

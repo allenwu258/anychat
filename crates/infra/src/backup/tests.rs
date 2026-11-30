@@ -144,6 +144,12 @@ async fn backup_round_trips_records_across_workspaces_and_sanitizes_active_calls
         .unwrap();
     write.commit().await.unwrap();
 
+    sqlx::query("UPDATE runs SET reasoning = ? WHERE id = ?")
+        .bind(json!({"text": "思考内容", "kind": "summary", "startedAt": 1, "endedAt": 2, "answerStartedAt": 2, "truncated": false}).to_string())
+        .bind(&selected)
+        .execute(source.pool())
+        .await
+        .unwrap();
     let backup = export(&source).await;
     let encoded = backup.to_string();
     for forbidden in [
@@ -161,6 +167,20 @@ async fn backup_round_trips_records_across_workspaces_and_sanitizes_active_calls
     assert_eq!(interrupted["state"], "interrupted");
     assert_eq!(interrupted["body"], "中断段落");
     assert_eq!(interrupted["preparedCall"]["modelName"], "GPT");
+    assert_eq!(
+        runs.iter().find(|run| run["id"] == selected).unwrap()["reasoning"]["text"],
+        "思考内容"
+    );
+    let mut legacy = backup.clone();
+    legacy["formatVersion"] = json!(1);
+    for run in legacy["workspace"]["runs"].as_array_mut().unwrap() {
+        run.as_object_mut().unwrap().remove("reasoning");
+    }
+    let legacy_preview = target
+        .preview_restore(owner(&target), upload(&legacy))
+        .await
+        .unwrap();
+    assert_eq!(legacy_preview.format_version, 1);
     let active_session = owner(&source);
     let active_preview = source
         .preview_restore(active_session, upload(&backup))
@@ -261,12 +281,12 @@ async fn invalid_stale_or_failed_restore_preserves_the_workspace() {
     let service = Infrastructure::open(root.path()).await.unwrap();
     let session = owner(&service);
     let mut backup = export(&service).await;
-    backup["formatVersion"] = json!(2);
+    backup["formatVersion"] = json!(3);
     assert!(matches!(
         service.preview_restore(session, upload(&backup)).await,
         Err(BackupError::UnsupportedFormat)
     ));
-    backup["formatVersion"] = json!(1);
+    backup["formatVersion"] = json!(2);
     let a = Uuid::new_v4();
     let b = Uuid::new_v4();
     backup["workspace"]["folders"] = json!([

@@ -1519,20 +1519,25 @@ fn follow_run_events(
             };
             revision = event.revision;
             let (event_name, payload) = match event.kind {
-                RunEventKind::Delta { text_delta } => ("delta", json!({
+                RunEventKind::Delta { text_delta, reasoning_delta, output } => ("delta", json!({
                     "epoch": event.epoch,
                     "runId": event.run_id,
                     "baseRevision": event.base_revision,
                     "revision": event.revision,
                     "textDelta": text_delta,
+                    "reasoningDelta": reasoning_delta,
+                    "answerStartedAt": output.answer_started_at,
+                    "reasoning": output.reasoning,
                 })),
-                RunEventKind::State { state, dispatch_state } => ("state", json!({
+                RunEventKind::State { state, dispatch_state, output } => ("state", json!({
                     "epoch": event.epoch,
                     "runId": event.run_id,
                     "baseRevision": event.base_revision,
                     "revision": event.revision,
                     "state": state,
                     "dispatchState": dispatch_state,
+                    "answerStartedAt": output.answer_started_at,
+                    "reasoning": output.reasoning,
                 })),
                 RunEventKind::Terminal { snapshot } => {
                     let mut payload = serde_json::to_value(snapshot.as_ref()).unwrap_or_else(|_| json!({}));

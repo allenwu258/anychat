@@ -79,6 +79,14 @@ pub enum InfrastructureError {
     Sqlite(#[from] sqlx::Error),
     #[error("SQLite migration failed: {0}")]
     Migration(#[from] MigrateError),
+    #[error("workspace {workspace} uses SQLite schema v{found}. This application supports up to v{supported}. Open the workspace with a newer AnyChat release")]
+    NewerWorkspaceSchema {
+        workspace: PathBuf,
+        found: i64,
+        supported: i64,
+    },
+    #[error("workspace {0} has missing or inconsistent SQLite migration history")]
+    InvalidMigrationHistory(PathBuf),
     #[error("could not create an upgrade backup in {directory}: {reason}")]
     MigrationBackup { directory: PathBuf, reason: String },
     #[error("workspace upgrade failed: {source}\nPre-upgrade database: {backup}")]
@@ -111,6 +119,7 @@ pub struct Infrastructure {
     backups: Arc<backup::BackupState>,
     run_events: Arc<StdMutex<HashMap<Uuid, broadcast::Sender<RunEvent>>>>,
     run_cancellations: Arc<StdMutex<HashMap<Uuid, RunCancellation>>>,
+    run_output: Arc<StdMutex<HashMap<Uuid, runs::ActiveOutput>>>,
     provider_http: reqwest::Client,
     credential_cache: Arc<StdMutex<HashMap<Uuid, String>>>,
     page_key: Uuid,
@@ -187,6 +196,7 @@ impl Infrastructure {
             backups: Arc::new(backup::BackupState::default()),
             run_events: Arc::new(StdMutex::new(HashMap::new())),
             run_cancellations: Arc::new(StdMutex::new(HashMap::new())),
+            run_output: Arc::new(StdMutex::new(HashMap::new())),
             provider_http,
             credential_cache: Arc::new(StdMutex::new(HashMap::new())),
             page_key: Uuid::new_v4(),
@@ -485,7 +495,7 @@ mod tests {
         .fetch_one(infrastructure.pool())
         .await
         .unwrap();
-        assert_eq!(migration_version, 3);
+        assert_eq!(migration_version, 4);
 
         let preset_count = sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM assistant_presets WHERE workspace_id = ? AND name = ?",
