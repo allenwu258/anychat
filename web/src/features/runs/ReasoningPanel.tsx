@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { api, isTerminal, RunSnapshot } from './api';
-import { CopyText, MessageMarkdown } from './MessageMarkdown';
+import { ChatMarkdown } from '../rendering/ChatMarkdown';
+import { CopyText } from '../rendering/CopyText';
 
 export type ReasoningDisclosure = 'open' | 'closed';
 
@@ -58,7 +59,8 @@ export function ReasoningPanel({ run, epoch, disclosure, onToggle, observing }: 
       </button>
       <div id={regionId} hidden={!open} className="reasoning-content">
         {open && <>
-          {text !== undefined ? <MessageMarkdown text={text} streaming={!terminal && reasoning.endedAt == null} />
+          {text !== undefined ? <ChatMarkdown messageId={epoch + '/reasoning/' + run.runId} role="reasoning"
+            source={text} streaming={!terminal && reasoning.endedAt == null} />
             : error ? <button type="button" className="text-button" onClick={() => setAttempt((value) => value + 1)}>重新加载思考</button>
               : <span role="status">正在加载思考…</span>}
           {reasoning.truncated && <p className="run-note">思考内容已达到显示上限。</p>}

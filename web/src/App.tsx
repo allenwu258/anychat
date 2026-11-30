@@ -12,7 +12,8 @@ import {
 import ProviderSettingsPage from './features/providers/ProviderSettings';
 import { ContextDetails, ContextSettings } from './features/runs/ContextDetails';
 import { AssistantPreset, ChatPreferences, ChatSettings } from './features/runs/ChatSettings';
-import { CopyText, MessageMarkdown } from './features/runs/MessageMarkdown';
+import { ChatMarkdown } from './features/rendering/ChatMarkdown';
+import { CopyText } from './features/rendering/CopyText';
 import { ReasoningPanel, ReasoningDisclosure } from './features/runs/ReasoningPanel';
 import { useObservedRun } from './features/runs/useObservedRun';
 import { useChatDrafts } from './features/runs/useChatDrafts';
@@ -472,10 +473,16 @@ function App() {
     setReloadKey((key) => key + 1);
   }, [runSnapshot]);
 
-  useLayoutEffect(() => {
-    const viewport = messageScroll.current;
-    if (viewport && followTail.current) viewport.scrollTop = viewport.scrollHeight;
-  }, [turns, runSnapshot?.revision, settingsOpen]);
+  const observeMessageList = useCallback((list: HTMLDivElement | null) => {
+    const viewport = list?.parentElement;
+    if (!list || !viewport) return;
+    const observer = new ResizeObserver(() => {
+      if (followTail.current) viewport.scrollTop = viewport.scrollHeight;
+    });
+    observer.observe(list);
+    observer.observe(viewport);
+    return () => observer.disconnect();
+  }, []);
 
   useLayoutEffect(() => {
     const input = composer.current;
@@ -816,7 +823,7 @@ function App() {
               <h2>从一个问题开始</h2>
             </div>
           ) : (
-            <div className="message-list">
+            <div className="message-list" ref={observeMessageList}>
               {historyCursor && <button className="secondary-button history-more" type="button" disabled={pageLoading} onClick={() => void loadOlderTurns()}>加载更早消息</button>}
               {visibleTurns.map((turn, index) => {
                 const savedRun = turn.runs.find((run) => run.runId === turn.selectedRunId) ?? turn.runs.at(-1);
@@ -840,7 +847,7 @@ function App() {
                       <div className="message-avatar user-avatar">你</div>
                       <div className="message-content">
                         <span className="message-author">你</span>
-                        <p>{turn.userText}</p>
+                        <ChatMarkdown messageId={session.meta.epoch + '/user/' + turn.id} role="user" source={turn.userText} />
                         <div className="user-message-actions"><CopyText text={turn.userText} /></div>
                       </div>
                     </div>
@@ -860,7 +867,8 @@ function App() {
                               ...current, [session.meta.epoch + '/' + visibleRun.runId]: value,
                             }))}
                           />}
-                          {visibleRun.text && <MessageMarkdown text={visibleRun.text} streaming={!isTerminal(visibleRun.state)} />}
+                          {visibleRun.text && <ChatMarkdown messageId={session.meta.epoch + '/answer/' + visibleRun.runId}
+                            role="answer" source={visibleRun.text} streaming={!isTerminal(visibleRun.state)} />}
                           {!isTerminal(visibleRun.state) && <span className="typing-indicator"><i /><i /><i /></span>}
                           {visibleRun.state === 'stopped' && <span className="run-note">已停止</span>}
                           {visibleRun.state === 'interrupted' && <span className="run-note">应用关闭时任务已中断</span>}

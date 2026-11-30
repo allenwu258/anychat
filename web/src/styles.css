@@ -201,8 +201,6 @@ button { cursor: pointer; }
 :root[data-theme="dark"] .reasoning-panel { background: #222b25; color: #ccd9ce; border-color: #405347; }
 .message-author { display: block; margin: 2px 0 7px; color: #829087; font-size: 10px; font-weight: 600; }
 .user-message .message-author { text-align: right; }
-.user-message .message-content > p { width: fit-content; max-width: 100%; margin: 0 0 0 auto; padding: 11px 14px; border: 1px solid #e7eae3; border-radius: 13px 3px 13px 13px; color: #38443d; background: #fff; font-size: 13px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
-.assistant-text { margin: 0; color: #37423b; font-size: 13px; line-height: 1.85; white-space: pre-wrap; overflow-wrap: anywhere; }
 .run-note { display: inline-block; margin-top: 9px; color: #8d9c91; font-size: 10px; }
 .answer-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; margin-top: 10px; }
 .answer-actions select { max-width: 100%; padding: 3px 6px; border: 1px solid #dce6dd; border-radius: 6px; color: #46564b; background: #fff; font: inherit; font-size: 11px; }
@@ -305,26 +303,13 @@ button { cursor: pointer; }
 .draft-notice .text-button, .conversation-header .text-button { font-size: 12px; }
 .user-message-actions { display: flex; justify-content: flex-end; gap: 5px; margin-top: 4px; }
 .copy-feedback { font-size: 11px; color: #65796a; }
-.markdown-body { color: #37423b; font-size: 14px; line-height: 1.75; overflow-wrap: anywhere; }
-.markdown-body > :first-child { margin-top: 0; }
-.markdown-body > :last-child { margin-bottom: 0; }
-.markdown-body a { color: #365f48; text-decoration: underline; }
-.markdown-body blockquote { margin-left: 0; padding-left: 12px; border-left: 2px solid #c4d5c9; }
-.markdown-body code { padding: 2px 4px; border-radius: 4px; background: #e9eee9; font-family: 'IBM Plex Mono', Consolas, monospace; }
-.markdown-code { overflow: hidden; margin: 12px 0; border: 1px solid #dce6dd; border-radius: 8px; background: #eff3ee; }
-.markdown-code-actions { display: flex; justify-content: flex-end; gap: 6px; padding: 3px 10px; }
-.markdown-code pre { margin: 0; padding: 6px 12px 12px; overflow: auto; }
-.markdown-code code { padding: 0; background: transparent; overflow-wrap: normal; }
-.markdown-table { overflow-x: auto; }
-.markdown-table table { border-collapse: collapse; }
-.markdown-table th, .markdown-table td { padding: 4px 8px; border: 1px solid #cbd8cd; }
 
 :root[data-theme="dark"] { color-scheme: dark; background: #17201c; }
 :root[data-theme="dark"] .chat-shell, :root[data-theme="dark"] .message-scroll { background: #17201c; }
 :root[data-theme="dark"] :is(.conversation-header, .composer-area, .chat-settings, .context-settings-form) { background: #212c26; color: #e0ebe3; border-color: #384a40; }
-:root[data-theme="dark"] :is(.composer, .model-route-picker, .context-settings-form input, .context-settings-form textarea, .chat-settings select, .preset-picker select, .user-message .message-content > p, .answer-actions select, .header-settings-button, .stop-button, .sidebar-toggle, .markdown-code, .markdown-body code) { background: #29382f; color: #e0ebe3; border-color: #4b6254; }
-:root[data-theme="dark"] :is(.conversation-header h1, .markdown-body, .empty-state h2, .assistant-text, .composer textarea, .model-route-picker select, .context-settings-form label, .run-context-details) { color: #e0ebe3; }
-:root[data-theme="dark"] :is(.text-button, .markdown-body a, .draft-notice, .copy-feedback) { color: #a7c9b1; }
+:root[data-theme="dark"] :is(.composer, .model-route-picker, .context-settings-form input, .context-settings-form textarea, .chat-settings select, .preset-picker select, .answer-actions select, .header-settings-button, .stop-button, .sidebar-toggle) { background: #29382f; color: #e0ebe3; border-color: #4b6254; }
+:root[data-theme="dark"] :is(.conversation-header h1, .empty-state h2, .composer textarea, .model-route-picker select, .context-settings-form label, .run-context-details) { color: #e0ebe3; }
+:root[data-theme="dark"] :is(.text-button, .draft-notice, .copy-feedback) { color: #a7c9b1; }
 
 @media (max-width: 720px) {
   .chat-shell { grid-template-columns: 64px minmax(0, 1fr); }
