@@ -29,5 +29,8 @@ base64 = "0.22"
 hmac = "0.12"
 tempfile.workspace = true
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

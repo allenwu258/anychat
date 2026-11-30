@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::{unix_time_millis, Infrastructure};
 
 use super::provider_transport::{
-    list_models as list_upstream_models, normalize_base_url, prepare_chat, send_chat,
+    list_models as list_upstream_models, normalize_base_url, prepare_chat, send_chat_probe,
     send_prepared_chat, ChatInput, OutputFragment, ProviderCall, ReasoningOptions, StreamDecoder,
     TransportError,
 };
@@ -744,7 +744,7 @@ impl ProviderService for Infrastructure {
                 .output_limit(None, call.token_limits)
                 .map_err(|_| TransportError::InvalidTarget)?
                 .unwrap_or(default_limit);
-            let response = send_chat(
+            let response = send_chat_probe(
                 &self.provider_http,
                 &call,
                 credential.as_deref(),

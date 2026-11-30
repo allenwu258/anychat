@@ -179,11 +179,7 @@ impl Infrastructure {
         migrations::run(&pool, &workspace_root, &MIGRATOR).await?;
         validate_foreign_keys(&pool).await?;
         let workspace_info = initialize_workspace(&pool).await?;
-        let provider_http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(300))
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
+        let provider_http = provider_transport::provider_http_client_builder()
             .build()
             .map_err(|error| InfrastructureError::ProviderTransport(error.to_string()))?;
 

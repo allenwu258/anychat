@@ -5,7 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::{collections::HashSet, time::Duration};
 
 use anychat_core::{CatalogCandidate, ModelTokenLimits, RunUsage};
-use reqwest::{header, Client, Method, Request, RequestBuilder, Response, Url};
+use reqwest::{header, Client, ClientBuilder, Method, Request, RequestBuilder, Response, Url};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
@@ -16,6 +16,7 @@ const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STREAM_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CATALOG_PAGES: usize = 20;
 const MAX_CATALOG_MODELS: usize = 2_000;
+const PROVIDER_CHECK_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -169,6 +170,14 @@ fn check_literal_address(address: IpAddr) -> Result<Option<Vec<SocketAddr>>, Tra
     }
 }
 
+pub(crate) fn provider_http_client_builder() -> ClientBuilder {
+    // Running generations have no total request deadline and can be cancelled by their run.
+    Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+}
+
 async fn client_for_call(client: &Client, call: &ProviderCall) -> Result<Client, TransportError> {
     let Some(addresses) = validate_call_target(call).await? else {
         return Ok(client.clone());
@@ -178,11 +187,7 @@ async fn client_for_call(client: &Client, call: &ProviderCall) -> Result<Client,
         .host_str()
         .ok_or(TransportError::InvalidTarget)?
         .to_owned();
-    Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(300))
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
+    provider_http_client_builder()
         .resolve_to_addrs(&host, &addresses)
         .build()
         .map_err(|_| TransportError::Network)
@@ -239,7 +244,8 @@ pub(crate) async fn list_models(
     let mut models = Vec::new();
     for _ in 0..MAX_CATALOG_PAGES {
         let url = catalog_url(call, cursor.as_deref())?;
-        let request = authorized_request(&client, call, credential, Method::GET, url, None)?;
+        let request = authorized_request(&client, call, credential, Method::GET, url, None)?
+            .timeout(PROVIDER_CHECK_TIMEOUT);
         let response = tokio::select! {
             _ = cancellation.cancelled() => return Err(TransportError::Cancelled),
             response = request.send() => response.map_err(map_network_error)?,
@@ -264,15 +270,16 @@ pub(crate) async fn list_models(
     Err(TransportError::ResponseTooLarge)
 }
 
-pub(crate) async fn send_chat(
+pub(crate) async fn send_chat_probe(
     client: &Client,
     call: &ProviderCall,
     credential: Option<&str>,
     input: &ChatInput,
     cancellation: &CancellationToken,
 ) -> Result<Response, TransportError> {
-    let request = prepare_chat(client, call, credential, input, cancellation).await?;
-    let response = send_prepared_chat(request, cancellation).await?;
+    let (client, mut request) = prepare_chat(client, call, credential, input, cancellation).await?;
+    *request.timeout_mut() = Some(PROVIDER_CHECK_TIMEOUT);
+    let response = send_prepared_chat((client, request), cancellation).await?;
     if !response.status().is_success() {
         return Err(TransportError::HttpStatus(response.status().as_u16()));
     }
@@ -1104,6 +1111,51 @@ fn map_network_error(error: reqwest::Error) -> TransportError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn generation_transport_keeps_reading_after_five_minutes() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+        use tokio::time::{advance, pause, resume};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = provider_http_client_builder().build().unwrap();
+        let request = client
+            .get(format!("http://{}/chat", listener.local_addr().unwrap()))
+            .build()
+            .unwrap();
+        let response = tokio::spawn(async move {
+            send_prepared_chat((client, request), &CancellationToken::new()).await
+        });
+
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        let mut line = String::new();
+        loop {
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            line.clear();
+        }
+        pause();
+        advance(PROVIDER_CHECK_TIMEOUT + Duration::from_secs(1)).await;
+        resume();
+
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhello ")
+            .await
+            .unwrap();
+        let mut response = response.await.unwrap().unwrap();
+        assert_eq!(response.chunk().await.unwrap().unwrap(), "hello ");
+
+        pause();
+        advance(PROVIDER_CHECK_TIMEOUT + Duration::from_secs(1)).await;
+        resume();
+
+        socket.write_all(b"world").await.unwrap();
+        assert_eq!(response.bytes().await.unwrap(), "world");
+    }
 
     #[test]
     fn native_thinking_is_kept_separate_from_answers_for_each_protocol() {
