@@ -97,15 +97,27 @@ async fn backup_round_trips_records_across_workspaces_and_sanitizes_active_calls
         .execute(write.connection())
         .await
         .unwrap();
-    let plan = json!({
+    let legacy_plan = json!({
         "schemaVersion": 2, "policyVersion": 1, "projectionVersion": 1, "estimator": "test",
         "selectedTurns": 1, "params": {},
         "budget": {"inputLimitTokens": 4096, "reservedOutputTokens": 1024, "estimatedInputTokens": 20,
             "historyTurnLimit": 32, "inputLimitSource": "test"},
         "omitted": {"withoutSuccessfulAnswer": 0, "historyLimit": 0, "inputBudget": 0}
     });
+    let mut plan = legacy_plan.clone();
+    plan["policyVersion"] = json!(2);
+    plan["budget"]["inputLimitTokens"] = Value::Null;
+    plan["budget"]["inputLimitSource"] = json!("unbounded");
+    let mut early_plan = legacy_plan;
+    early_plan["selectedTurns"] = json!(0);
     for (id, turn_id, attempt, body, input_plan) in [
-        (&selected, &turn, 1, Some("重点搜索内容"), "{}".to_owned()),
+        (
+            &selected,
+            &turn,
+            1,
+            Some("重点搜索内容"),
+            early_plan.to_string(),
+        ),
         (&alternate, &turn, 2, Some("另一个版本"), "{}".to_owned()),
         (&active, &next, 1, None, plan.to_string()),
     ] {

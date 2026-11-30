@@ -315,6 +315,7 @@ impl RunService for Infrastructure {
             .unwrap_or_default();
         let system_prompt = &conversation.context.system_prompt;
         let mut params = conversation.context.params;
+        let protocol = prepared_call.as_ref().map(|call| call.protocol.as_str());
         if !prepared_call.as_ref().is_some_and(|call| {
             matches!(
                 call.protocol.as_str(),
@@ -323,7 +324,10 @@ impl RunService for Infrastructure {
         }) {
             params.temperature = None;
         }
-        let (plan, items) = plan_context(system_prompt, &input, &history, limits, params)?;
+        let (mut plan, items) = plan_context(system_prompt, &input, &history, limits, params)?;
+        if protocol == Some("anthropic_messages") && plan.params.max_output_tokens.is_none() {
+            plan.params.max_output_tokens = Some(plan.budget.reserved_output_tokens);
+        }
         let plan_json = serde_json::to_string(&plan).map_err(run_storage_error)?;
 
         let mut transaction = self.begin_write().await.map_err(run_storage_error)?;
@@ -859,9 +863,7 @@ impl Infrastructure {
                 current_user: row.try_get("user_text").map_err(run_storage_error)?,
                 history,
                 temperature: plan.as_ref().and_then(|plan| plan.params.temperature),
-                max_output_tokens: plan.map_or(anychat_core::DEFAULT_OUTPUT_TOKENS, |plan| {
-                    plan.budget.reserved_output_tokens
-                }),
+                max_output_tokens: plan.and_then(|plan| plan.params.max_output_tokens),
             },
         )))
     }

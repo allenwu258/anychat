@@ -23,6 +23,8 @@
 
 局域网模型服务可在「Provider 与模型」中选「本机 / 局域网 HTTP」，填写带版本的 API 根地址，例如 `http://192.168.1.20:8080/v1`。OpenAI 兼容服务可选「OpenAI Chat Completions」。上游开放无凭据访问时，鉴权方式选「无鉴权」，保存后刷新模型目录并添加模型。
 
+Chat Completions 可在 Provider 设置中选择模型支持的推理强度。选择「上游默认」会让模型服务自行决定。「对话上下文」的输出 token 上限留空时，Chat Completions 请求会省略 `max_tokens` 和 `max_completion_tokens`，由服务端决定输出长度。Anthropic Messages 要求携带 `max_tokens`，留空时由应用填写协议所需的值。
+
 离线使用前在联网环境安装 Ollama 并准备本地模型，确认关闭 Ollama 云功能，然后在 AnyChat 的 Provider 设置中使用本机回环地址和已下载的模型。断网运行时可继续使用工作区的历史、搜索、下载和备份。
 
 ## 核对发布包

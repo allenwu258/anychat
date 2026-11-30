@@ -327,7 +327,7 @@ fn validate_run(row: &Map<String, Value>) -> bool {
                 && serde_json::from_value::<ContextPlan>(row["inputPlan"].clone()).is_ok_and(
                     |plan| {
                         plan.params.is_valid()
-                            && plan.policy_version == 1
+                            && matches!(plan.policy_version, 1..=3)
                             && plan.projection_version == 1
                     },
                 )))

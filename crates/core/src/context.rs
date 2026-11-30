@@ -67,7 +67,7 @@ pub struct ContextOmissions {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextBudget {
-    pub input_limit_tokens: u32,
+    pub input_limit_tokens: Option<u32>,
     pub reserved_output_tokens: u32,
     pub estimated_input_tokens: u32,
     pub history_turn_limit: usize,
@@ -94,31 +94,37 @@ pub fn plan_context(
     limits: ModelTokenLimits,
     params: GenerationParams,
 ) -> Result<(ContextPlan, Vec<ContextItem>), RunError> {
-    let default_output_tokens = DEFAULT_OUTPUT_TOKENS
+    let default_reservation = DEFAULT_OUTPUT_TOKENS
         .min(limits.output.unwrap_or(DEFAULT_OUTPUT_TOKENS))
         .min(
             limits
                 .shared
                 .map_or(DEFAULT_OUTPUT_TOKENS, |window| (window / 4).max(1)),
         );
-    let output_tokens = params.max_output_tokens.unwrap_or(default_output_tokens);
-    if output_tokens == 0
-        || limits.output.is_some_and(|limit| output_tokens > limit)
-        || limits.shared.is_some_and(|window| output_tokens >= window)
-    {
+    let reserved_output_tokens = params.max_output_tokens.unwrap_or(default_reservation);
+    if params.max_output_tokens.is_some_and(|requested| {
+        requested == 0
+            || limits.output.is_some_and(|limit| requested > limit)
+            || limits.shared.is_some_and(|window| requested >= window)
+    }) {
         return Err(RunError::OutputBudgetInvalid);
     }
     let (limit, source) = match (limits.input, limits.shared) {
         (Some(input), Some(shared)) => (
-            input.min(shared.saturating_sub(output_tokens)),
+            input.min(shared.saturating_sub(reserved_output_tokens)),
             "model_catalog",
         ),
         (Some(input), None) => (input, "model_catalog"),
-        (None, Some(shared)) => (shared.saturating_sub(output_tokens), "model_catalog"),
-        (None, None) if output_tokens < DEFAULT_SHARED_WINDOW => {
-            (DEFAULT_SHARED_WINDOW - output_tokens, "local_fallback")
-        }
-        (None, None) => return Err(RunError::OutputBudgetInvalid),
+        (None, Some(shared)) => (
+            shared.saturating_sub(reserved_output_tokens),
+            "model_catalog",
+        ),
+        // An explicit output cap above the default reserve is only used to
+        // tighten the input budget when the model's shared window is known.
+        (None, None) => (
+            DEFAULT_SHARED_WINDOW - reserved_output_tokens.min(DEFAULT_OUTPUT_TOKENS),
+            "local_fallback",
+        ),
     };
     let mut estimated = REQUEST_OVERHEAD.saturating_add(message_cost(current.len() as u32));
     if !system.is_empty() {
@@ -160,17 +166,14 @@ pub fn plan_context(
     Ok((
         ContextPlan {
             schema_version: 2,
-            policy_version: 1,
+            policy_version: 3,
             projection_version: 1,
             estimator: "utf8_bytes_v1".into(),
             selected_turns,
-            params: GenerationParams {
-                max_output_tokens: Some(output_tokens),
-                temperature: params.temperature,
-            },
+            params,
             budget: ContextBudget {
-                input_limit_tokens: limit,
-                reserved_output_tokens: output_tokens,
+                input_limit_tokens: Some(limit),
+                reserved_output_tokens,
                 estimated_input_tokens: estimated,
                 history_turn_limit: history.turn_limit,
                 input_limit_source: source.into(),
@@ -277,6 +280,7 @@ mod tests {
             ]
         );
         assert_eq!(plan.budget.reserved_output_tokens, 80);
+        assert_eq!(plan.params.max_output_tokens, None);
         assert_eq!(
             plan.omitted,
             ContextOmissions {
@@ -305,5 +309,31 @@ mod tests {
             ),
             Err(RunError::ContextTooLarge)
         ));
+    }
+
+    #[test]
+    fn fallback_input_budget_and_requested_output_limit_are_independent() {
+        let history = ContextHistory {
+            newest_first: vec![candidate(20_000), candidate(30_000)],
+            eligible_count: 2,
+            preceding_turns: 2,
+            turn_limit: 32,
+        };
+        let (plan, items) = plan_context(
+            "",
+            "继续",
+            &history,
+            ModelTokenLimits::default(),
+            GenerationParams {
+                max_output_tokens: Some(8192),
+                temperature: None,
+            },
+        )
+        .unwrap();
+        assert!(items.is_empty());
+        assert_eq!(plan.budget.input_limit_tokens, Some(3072));
+        assert_eq!(plan.budget.reserved_output_tokens, 8192);
+        assert_eq!(plan.params.max_output_tokens, Some(8192));
+        assert_eq!(plan.omitted.input_budget, 2);
     }
 }

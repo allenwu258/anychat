@@ -61,8 +61,9 @@ export type RunContext = {
   usage: RunSnapshot['usage'];
   legacy: boolean;
   estimator?: string;
+  params?: { maxOutputTokens?: number };
   budget?: {
-    inputLimitTokens: number;
+    inputLimitTokens: number | null;
     reservedOutputTokens: number;
     estimatedInputTokens: number;
     historyTurnLimit: number;

@@ -930,7 +930,7 @@ mod tests {
                         let valid = body["model"] == "fixture:latest"
                             && body["stream"] == true
                             && ((user == "请回复：连接成功" && budget == 64)
-                                || (user == "你好上游" && budget == 1024)
+                                || (user == "你好上游" && body.pointer("/options/num_predict").is_none())
                                 || (user == "继续" && budget == 128 && body["messages"] == json!([
                                     {"role":"system","content":"保留指令"},
                                     {"role":"user","content":"你好上游"},

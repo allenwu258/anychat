@@ -81,12 +81,16 @@ impl ProviderService for Infrastructure {
         if current.record.version != expected_version {
             return Err(ProviderError::VersionConflict);
         }
-        let execution_changed = current.record.protocol != write.protocol
+        let route_changed = current.record.protocol != write.protocol
             || current.record.base_url != write.base_url
             || current.record.connection_kind != write.connection_kind
             || current.record.auth_kind != write.auth_kind
             || current.record.enabled != write.enabled
-            || current.record.compat_options != write.compat_options;
+            || ["includeUsage", "maxTokensField"]
+                .into_iter()
+                .any(|key| current.record.compat_options.get(key) != write.compat_options.get(key));
+        let execution_changed =
+            route_changed || current.record.compat_options != write.compat_options;
         let credential_binding_changed = current.record.protocol != write.protocol
             || current.record.base_url != write.base_url
             || current.record.auth_kind != write.auth_kind;
@@ -94,17 +98,12 @@ impl ProviderService for Infrastructure {
             current.record.execution_revision + i64::from(execution_changed);
         let now = unix_time_millis().map_err(|error| ProviderError::Storage(error.to_string()))?;
         let mut transaction = self.begin_write().await.map_err(provider_storage)?;
-        let consent_fingerprint = if execution_changed || write.connection_kind != "remote" {
-            None
-        } else {
-            sqlx::query_scalar::<_, Option<String>>(
-                "SELECT remote_consent_fingerprint FROM providers WHERE id = ?",
-            )
-            .bind(id.to_string())
-            .fetch_one(transaction.connection())
-            .await
-            .map_err(provider_storage)?
-        };
+        let consent_fingerprint = (!route_changed
+            && write.connection_kind == "remote"
+            && current.record.remote_confirmed)
+            .then(|| {
+                remote_fingerprint_for(&write.protocol, &write.base_url, next_execution_revision)
+            });
         let result = sqlx::query("UPDATE providers SET name = ?, protocol = ?, base_url = ?, connection_kind = ?, auth_kind = ?, compat_options_json = ?, enabled = ?, remote_consent_fingerprint = ?, credential_slot_id = CASE WHEN ? THEN NULL ELSE credential_slot_id END, version = version + 1, execution_revision = ?, updated_at = ? WHERE id = ? AND version = ? AND archived_at IS NULL")
             .bind(write.name)
             .bind(write.protocol)
@@ -130,7 +129,7 @@ impl ProviderService for Infrastructure {
                 mark_credential_for_cleanup(transaction.connection(), slot_id, now).await?;
             }
         }
-        if execution_changed {
+        if route_changed {
             sqlx::query("UPDATE models SET routing_state = 'needs_review', route_revision = route_revision + 1, version = version + 1, updated_at = ? WHERE provider_id = ? AND archived_at IS NULL")
                 .bind(now)
                 .bind(id.to_string())
@@ -732,6 +731,11 @@ impl ProviderService for Infrastructure {
         let credential = self.credential_for_call(&call)?;
         let cancellation = CancellationToken::new();
         let result = async {
+            let max_output_tokens = if call.compat_options.get("reasoningEffort").is_some() {
+                anychat_core::DEFAULT_OUTPUT_TOKENS
+            } else {
+                PROBE_OUTPUT_TOKENS
+            };
             let response = send_chat(
                 &self.provider_http,
                 &call,
@@ -740,7 +744,7 @@ impl ProviderService for Infrastructure {
                     system_prompt: "只用简短中文回答。".into(),
                     current_user: "请回复：连接成功".into(),
                     history: Vec::new(),
-                    max_output_tokens: PROBE_OUTPUT_TOKENS,
+                    max_output_tokens: Some(max_output_tokens),
                     temperature: None,
                 },
                 &cancellation,
@@ -1228,12 +1232,20 @@ pub(crate) fn validate_provider_write(
     }
     let valid_compatibility = match value.protocol.as_str() {
         "openai_chat_completions" => value.compat_options.as_object().is_some_and(|options| {
-            options
-                .keys()
-                .all(|key| matches!(key.as_str(), "includeUsage" | "maxTokensField"))
-                && options.get("includeUsage").is_none_or(Value::is_boolean)
+            options.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "includeUsage" | "maxTokensField" | "reasoningEffort"
+                )
+            }) && options.get("includeUsage").is_none_or(Value::is_boolean)
                 && options.get("maxTokensField").is_none_or(|value| {
                     matches!(value.as_str(), Some("max_tokens" | "max_completion_tokens"))
+                })
+                && options.get("reasoningEffort").is_none_or(|value| {
+                    matches!(
+                        value.as_str(),
+                        Some("none" | "minimal" | "low" | "medium" | "high" | "xhigh")
+                    )
                 })
         }),
         _ => value
@@ -1908,8 +1920,26 @@ mod tests {
             .unwrap();
         assert!(confirmed.remote_confirmed);
 
+        let mut reasoning = openai_write();
+        reasoning.compat_options["reasoningEffort"] = json!("high");
+        let updated = service
+            .update_provider(provider.id, confirmed.version, reasoning.clone())
+            .await
+            .unwrap();
+        assert!(updated.remote_confirmed);
+        assert_eq!(updated.credential_status, confirmed.credential_status);
+        assert_eq!(updated.execution_revision, confirmed.execution_revision + 1);
+        assert_eq!(updated.compat_options["reasoningEffort"], "high");
+        reasoning.compat_options["reasoningEffort"] = json!("unsupported");
+        assert!(matches!(
+            service
+                .update_provider(provider.id, updated.version, reasoning)
+                .await,
+            Err(ProviderError::InvalidInput)
+        ));
+
         let cleared = service
-            .clear_credential(provider.id, confirmed.version)
+            .clear_credential(provider.id, updated.version)
             .await
             .unwrap();
         assert_eq!(cleared.credential_status, "missing");

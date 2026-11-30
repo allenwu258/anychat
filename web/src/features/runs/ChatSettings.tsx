@@ -100,7 +100,7 @@ export function ChatSettings({ epoch, models, presets, preferences, onChange }: 
         {preset.defaultModelId && !models.some((model) => model.id === preset.defaultModelId) && <option value={preset.defaultModelId}>模型当前不可用</option>}
         {models.map((model) => <option key={model.id} value={model.id}>{model.displayName}</option>)}
       </select></label>
-      <label>输出 token 上限<input type="number" min={1} max={65536} value={preset.params.maxOutputTokens ?? ''} onChange={(event) => setPreset({ ...preset, params: { ...preset.params, maxOutputTokens: event.target.value ? event.target.valueAsNumber : undefined } })} /></label>
+      <label>输出 token 上限<input type="number" min={1} max={65536} placeholder="留空使用协议默认" value={preset.params.maxOutputTokens ?? ''} onChange={(event) => setPreset({ ...preset, params: { ...preset.params, maxOutputTokens: event.target.value ? event.target.valueAsNumber : undefined } })} /></label>
       <label>温度（Ollama / Gemini）<input type="number" min={0} max={2} step={0.01} value={preset.params.temperature ?? ''} onChange={(event) => setPreset({ ...preset, params: { ...preset.params, temperature: event.target.value ? event.target.valueAsNumber : undefined } })} /></label>
       <button type="submit" className="text-button" disabled={busy}>保存助手</button>
       {preset.id && <button type="button" className="text-button" disabled={busy} onClick={() => {

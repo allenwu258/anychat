@@ -49,7 +49,7 @@ export function ContextSettings({ conversationId, epoch, onSaved }: { conversati
       {error && <p role="alert">{error}</p>}
       <label>系统指令<textarea rows={3} value={settings.systemPrompt} onChange={(event) => setSettings({ ...settings, systemPrompt: event.target.value })} /></label>
       <label>历史问答轮数上限<input type="number" min={0} max={256} required value={Number.isNaN(settings.historyTurnLimit) ? '' : settings.historyTurnLimit} onChange={(event) => setSettings({ ...settings, historyTurnLimit: event.target.valueAsNumber })} /></label>
-      <label>输出 token 上限<input type="number" min={1} max={65536} placeholder="自动" value={settings.params.maxOutputTokens ?? ''} onChange={(event) => setSettings({ ...settings, params: { ...settings.params, maxOutputTokens: event.target.value ? event.target.valueAsNumber : undefined } })} /></label>
+      <label>输出 token 上限<input type="number" min={1} max={65536} placeholder="留空使用协议默认" value={settings.params.maxOutputTokens ?? ''} onChange={(event) => setSettings({ ...settings, params: { ...settings.params, maxOutputTokens: event.target.value ? event.target.valueAsNumber : undefined } })} /></label>
       <label>温度（Ollama / Gemini）<input type="number" min={0} max={2} step={0.01} placeholder="自动" value={settings.params.temperature ?? ''} onChange={(event) => setSettings({ ...settings, params: { ...settings.params, temperature: event.target.value ? event.target.valueAsNumber : undefined } })} /></label>
       <button type="submit" className="text-button" disabled={saving}>{saving ? '保存中…' : '保存设置'}</button>
     </form>
@@ -72,7 +72,7 @@ export function ContextDetails({ runId, epoch, turns }: { runId: string; epoch: 
   if (error) return <p role="alert">{error}</p>;
   if (!context) return <p role="status">正在读取上下文…</p>;
   if (context.legacy) return <p>此回答生成于上下文记录功能启用前。</p>;
-  const { budget, omitted, usage } = context;
+  const { budget, omitted, params, usage } = context;
   const dispatchLabels: Record<string, string> = {
     not_attempted: '未派发',
     attempted: '已尝试派发，上游结果可能未知',
@@ -81,7 +81,7 @@ export function ContextDetails({ runId, epoch, turns }: { runId: string; epoch: 
   return (
     <div className="run-context-details">
       <p>{dispatchLabels[context.dispatchState]}</p>
-      {budget && <p>本地估算 {budget.estimatedInputTokens} / {budget.inputLimitTokens} 输入 token · 预留 {budget.reservedOutputTokens} 输出 token</p>}
+      {budget && <p>本地估算 {budget.estimatedInputTokens}{budget.inputLimitTokens === null ? '' : ` / ${budget.inputLimitTokens}`} 输入 token · 输出上限 {params?.maxOutputTokens ?? '由上游决定'}</p>}
       {usage && <p>上游计量 · 输入 {usage.inputTokens ?? '未知'} · 输出 {usage.outputTokens ?? '未知'}</p>}
       {omitted && <p>省略轮次 · 无成功回答 {omitted.withoutSuccessfulAnswer} · 轮数限制 {omitted.historyLimit} · 输入预算 {omitted.inputBudget}</p>}
       {context.systemPrompt && <div><strong>系统指令</strong><p>{context.systemPrompt}</p></div>}

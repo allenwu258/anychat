@@ -39,7 +39,7 @@ pub(crate) struct ChatInput {
     pub system_prompt: String,
     pub current_user: String,
     pub history: Vec<(String, String)>,
-    pub max_output_tokens: u32,
+    pub max_output_tokens: Option<u32>,
     pub temperature: Option<f64>,
 }
 
@@ -715,12 +715,21 @@ fn chat_request(
     let body = match call.protocol.as_str() {
         "openai_chat_completions" => {
             let mut body = json!({"model":call.upstream_model_id,"messages":messages_with_system(),"stream":true});
-            let output_field = call
+            if let Some(limit) = max_output_tokens {
+                let output_field = call
+                    .compat_options
+                    .get("maxTokensField")
+                    .and_then(Value::as_str)
+                    .unwrap_or("max_completion_tokens");
+                body[output_field] = json!(limit);
+            }
+            if let Some(effort) = call
                 .compat_options
-                .get("maxTokensField")
+                .get("reasoningEffort")
                 .and_then(Value::as_str)
-                .unwrap_or("max_completion_tokens");
-            body[output_field] = json!(max_output_tokens);
+            {
+                body["reasoning_effort"] = json!(effort);
+            }
             if call
                 .compat_options
                 .get("includeUsage")
@@ -736,14 +745,19 @@ fn chat_request(
                 .messages()
                 .map(|(role, text)| json!({"role":role,"type":"message","content":text}))
                 .collect();
-            let mut body = json!({"model":call.upstream_model_id,"input":items,"stream":true,"store":false,"max_output_tokens":max_output_tokens});
+            let mut body =
+                json!({"model":call.upstream_model_id,"input":items,"stream":true,"store":false});
+            if let Some(limit) = max_output_tokens {
+                body["max_output_tokens"] = json!(limit);
+            }
             if !system.is_empty() {
                 body["instructions"] = json!(system);
             }
             ("responses", body)
         }
         "anthropic_messages" => {
-            let mut body = json!({"model":call.upstream_model_id,"max_tokens":max_output_tokens,"messages":messages(),"stream":true});
+            let limit = max_output_tokens.unwrap_or(anychat_core::DEFAULT_OUTPUT_TOKENS);
+            let mut body = json!({"model":call.upstream_model_id,"max_tokens":limit,"messages":messages(),"stream":true});
             if !system.is_empty() {
                 body["system"] = json!(system);
             }
@@ -755,7 +769,10 @@ fn chat_request(
             let mut url = append_path(base, &endpoint)?;
             url.query_pairs_mut().append_pair("alt", "sse");
             let contents: Vec<_> = input.messages().map(|(role, text)| json!({"role":if role == "assistant" {"model"} else {role},"parts":[{"text":text}]})).collect();
-            let mut body = json!({"contents":contents,"generationConfig":{"maxOutputTokens":max_output_tokens}});
+            let mut body = json!({"contents":contents});
+            if let Some(limit) = max_output_tokens {
+                body["generationConfig"]["maxOutputTokens"] = json!(limit);
+            }
             if let Some(temperature) = input.temperature {
                 body["generationConfig"]["temperature"] = json!(temperature);
             }
@@ -765,7 +782,10 @@ fn chat_request(
             return Ok((Method::POST, url, body));
         }
         "ollama_chat" => {
-            let mut body = json!({"model":call.upstream_model_id,"messages":messages_with_system(),"stream":true,"options":{"num_predict":max_output_tokens}});
+            let mut body = json!({"model":call.upstream_model_id,"messages":messages_with_system(),"stream":true});
+            if let Some(limit) = max_output_tokens {
+                body["options"]["num_predict"] = json!(limit);
+            }
             if let Some(temperature) = input.temperature {
                 body["options"]["temperature"] = json!(temperature);
             }
@@ -1119,6 +1139,48 @@ mod tests {
     }
 
     #[test]
+    fn chat_completions_sends_reasoning_effort_only_when_configured() {
+        let mut call: ProviderCall = serde_json::from_value(json!({
+            "providerId":"provider", "modelId":"model", "upstreamModelId":"model",
+            "providerName":"Local", "modelName":"Local model", "protocol":"openai_chat_completions",
+            "baseUrl":"http://127.0.0.1:8080/v1", "connectionKind":"local", "authKind":"none",
+            "providerRevision":1, "modelRouteRevision":1, "remoteConfirmed":false, "compatOptions":{}
+        })).unwrap();
+        let mut input = ChatInput {
+            system_prompt: String::new(),
+            current_user: "question".into(),
+            history: Vec::new(),
+            max_output_tokens: None,
+            temperature: None,
+        };
+
+        let (_, _, body) = chat_request(&call, &input).unwrap();
+        for field in ["reasoning_effort", "max_tokens", "max_completion_tokens"] {
+            assert!(body.get(field).is_none());
+        }
+        call.compat_options = json!({"reasoningEffort": "high", "maxTokensField": "max_tokens"});
+        let (_, url, body) = chat_request(&call, &input).unwrap();
+        assert_eq!(url.path(), "/v1/chat/completions");
+        assert_eq!(body["reasoning_effort"], "high");
+        assert!(body.get("max_tokens").is_none());
+        assert!(body.get("max_completion_tokens").is_none());
+
+        input.max_output_tokens = Some(1600);
+        let (_, _, body) = chat_request(&call, &input).unwrap();
+        assert_eq!(body["max_tokens"], 1600);
+        call.compat_options = json!({});
+        let (_, _, body) = chat_request(&call, &input).unwrap();
+        assert_eq!(body["max_completion_tokens"], 1600);
+
+        call.protocol = "openai_responses".into();
+        assert!(chat_request(&call, &input)
+            .unwrap()
+            .2
+            .get("reasoning_effort")
+            .is_none());
+    }
+
+    #[test]
     fn gemini_generation_uses_sse_and_the_supplied_budget() {
         let call: ProviderCall = serde_json::from_value(json!({
             "providerId":"provider", "modelId":"model", "upstreamModelId":"models/gemini-2.5-flash",
@@ -1130,7 +1192,7 @@ mod tests {
             system_prompt: "system".into(),
             current_user: "user".into(),
             history: vec![("first".into(), "answer".into())],
-            max_output_tokens: 64,
+            max_output_tokens: Some(64),
             temperature: None,
         };
         let (method, url, body) = chat_request(&call, &input).unwrap();

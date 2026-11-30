@@ -77,8 +77,20 @@ const initialDraft = {
   connectionKind: 'remote' as 'local' | 'remote',
   authKind: 'bearer',
   maxTokensField: 'max_completion_tokens',
+  reasoningEffort: '',
   secret: '',
 };
+
+const reasoningEfforts = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
+
+function compatibilityOptions(draft: typeof initialDraft, saved: Record<string, unknown> = {}) {
+  if (draft.protocol !== 'openai_chat_completions') return {};
+  return {
+    ...(saved.includeUsage !== undefined ? { includeUsage: saved.includeUsage } : {}),
+    ...(draft.maxTokensField !== initialDraft.maxTokensField || 'maxTokensField' in saved ? { maxTokensField: draft.maxTokensField } : {}),
+    ...(draft.reasoningEffort ? { reasoningEffort: draft.reasoningEffort } : {}),
+  };
+}
 
 export default function ProviderSettingsPage({ epoch, onClose, onDefaultModelChanged }: Props) {
   const [protocols, setProtocols] = useState<ProviderProtocol[]>([]);
@@ -112,6 +124,12 @@ export default function ProviderSettingsPage({ epoch, onClose, onDefaultModelCha
     {draft.protocol === 'anthropic_messages' && <label>鉴权方式<select value={draft.authKind} onChange={(event) => setDraft((current) => ({ ...current, authKind: event.target.value, secret: '' }))}><option value="bearer">Bearer</option><option value="anthropic_api_key">X-API-Key（兼容）</option></select></label>}
     {supportsKeyless && <label>鉴权方式<select value={draft.authKind} onChange={(event) => setDraft((current) => ({ ...current, authKind: event.target.value, secret: '' }))}><option value="bearer">Bearer</option><option value="none">无鉴权</option></select></label>}
     {draft.protocol === 'openai_chat_completions' && <label>输出上限字段<select value={draft.maxTokensField} onChange={(event) => setDraft((current) => ({ ...current, maxTokensField: event.target.value }))}><option value="max_completion_tokens">max_completion_tokens</option><option value="max_tokens">max_tokens（兼容）</option></select></label>}
+    {draft.protocol === 'openai_chat_completions' && <label>推理强度
+      <select value={draft.reasoningEffort} onChange={(event) => setDraft((current) => ({ ...current, reasoningEffort: event.target.value }))}>
+        <option value="">上游默认</option>
+        {reasoningEfforts.map((effort) => <option key={effort} value={effort}>{effort}</option>)}
+      </select>
+    </label>}
   </>;
   const connectionField = (
     <label>连接类型
@@ -160,6 +178,7 @@ export default function ProviderSettingsPage({ epoch, onClose, onDefaultModelCha
       authKind: protocol.authKind,
       secret: '',
       maxTokensField: initialDraft.maxTokensField,
+      reasoningEffort: initialDraft.reasoningEffort,
     }));
     setSelectedPresetId('');
   }
@@ -181,14 +200,14 @@ export default function ProviderSettingsPage({ epoch, onClose, onDefaultModelCha
       return;
     }
     setSelectedPresetId(preset.id);
-    setDraft((current) => ({
-      ...current,
+    setDraft({
+      ...initialDraft,
       name: preset.name,
       protocol: preset.protocol,
       baseUrl: preset.baseUrl,
       connectionKind: preset.connectionKind,
       authKind: preset.authKind,
-    }));
+    });
   }
 
   async function createProvider(event: FormEvent<HTMLFormElement>) {
@@ -208,7 +227,7 @@ export default function ProviderSettingsPage({ epoch, onClose, onDefaultModelCha
           baseUrl: draft.baseUrl.trim(),
           connectionKind: draft.connectionKind,
           authKind: draft.authKind,
-          compatOptions: draft.protocol === 'openai_chat_completions' ? { maxTokensField: draft.maxTokensField } : {},
+          compatOptions: compatibilityOptions(draft, { maxTokensField: draft.maxTokensField }),
           enabled: true,
         }),
       });
@@ -248,6 +267,7 @@ export default function ProviderSettingsPage({ epoch, onClose, onDefaultModelCha
       authKind: selectedProvider.authKind,
       secret: '',
       maxTokensField: selectedProvider.compatOptions.maxTokensField === 'max_tokens' ? 'max_tokens' : initialDraft.maxTokensField,
+      reasoningEffort: typeof selectedProvider.compatOptions.reasoningEffort === 'string' ? selectedProvider.compatOptions.reasoningEffort : initialDraft.reasoningEffort,
     });
     setEditingProvider(true);
     setProviderEnabled(selectedProvider.enabled);
@@ -269,10 +289,7 @@ export default function ProviderSettingsPage({ epoch, onClose, onDefaultModelCha
           baseUrl: draft.baseUrl.trim(),
           connectionKind: draft.connectionKind,
           authKind: draft.authKind,
-          compatOptions: draft.protocol === 'openai_chat_completions' ? {
-            ...selectedProvider.compatOptions,
-            ...(draft.maxTokensField !== initialDraft.maxTokensField || 'maxTokensField' in selectedProvider.compatOptions ? { maxTokensField: draft.maxTokensField } : {}),
-          } : {},
+          compatOptions: compatibilityOptions(draft, selectedProvider.compatOptions),
           enabled: providerEnabled,
         }),
       });
