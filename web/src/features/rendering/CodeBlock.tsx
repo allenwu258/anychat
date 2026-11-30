@@ -4,23 +4,7 @@ import { CopyText } from './CopyText';
 import { subscribeHighlight } from './highlight';
 import { highlightLanguage, maxHighlightSourceLength } from './highlightProtocol';
 import type { HighlightToken } from './highlightProtocol';
-
-const visibilityListeners = new WeakMap<Element, (visible: boolean) => void>();
-let visibilityObserver: IntersectionObserver | undefined;
-
-function observeVisibility(element: Element, listener: (visible: boolean) => void) {
-  if (typeof IntersectionObserver === 'undefined') return;
-
-  visibilityObserver ??= new IntersectionObserver((entries) => {
-    for (const entry of entries) visibilityListeners.get(entry.target)?.(entry.isIntersecting);
-  });
-  visibilityListeners.set(element, listener);
-  visibilityObserver.observe(element);
-  return () => {
-    visibilityObserver?.unobserve(element);
-    visibilityListeners.delete(element);
-  };
-}
+import { observeVisibility } from './observeVisibility';
 
 export const CodeBlock = memo(function CodeBlock({ source, language, complete }: {
   source: string;

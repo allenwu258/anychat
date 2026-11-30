@@ -81,3 +81,112 @@
 .markdown-table { overflow-x: auto; }
 .markdown-table table { border-collapse: collapse; overflow-wrap: normal; }
 .markdown-table th, .markdown-table td { padding: 4px 8px; border: 1px solid var(--markdown-border); }
+
+.rich-block-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 8px 12px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.rich-block-toolbar > :first-child { margin-inline-end: auto; }
+.html-block, .mermaid-block {
+  min-width: 0;
+  margin: 12px 0;
+  border: 1px solid var(--markdown-border);
+  border-radius: 8px;
+  background: var(--markdown-user-surface);
+}
+.mermaid-block > img {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: calc(100% - 24px);
+  max-height: 36rem;
+  margin: 6px auto 12px;
+  object-fit: contain;
+}
+.mermaid-block .markdown-code { margin: 0 10px 10px; }
+.rich-block-status { margin: 0; padding: 12px; font-size: 13px; }
+
+.html-viewer {
+  width: min(1120px, calc(100vw - 40px));
+  height: min(780px, calc(100dvh - 40px));
+  max-width: none;
+  max-height: none;
+  margin: auto;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--markdown-border);
+  border-radius: 14px;
+  background: var(--markdown-user-surface);
+  box-shadow: 0 20px 80px #0b191a4d;
+}
+.html-viewer::backdrop { background: #101a20a1; }
+.html-viewer-layout { display: flex; flex-direction: column; height: 100%; }
+.html-viewer-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--markdown-border);
+}
+.html-viewer-header h2 {
+  flex: 1 1 100px;
+  min-width: 0;
+  margin: 0;
+  font-size: 15px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.html-viewer-modes { display: flex; flex-wrap: wrap; gap: 2px; padding: 3px; border-radius: 8px; background: var(--markdown-inline-code); }
+.html-viewer-header button {
+  padding: 5px 9px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.html-viewer-header button[aria-pressed="true"], .html-viewer-header button:hover {
+  border-color: var(--markdown-border);
+  background: var(--markdown-user-surface);
+}
+.html-viewer-header .html-viewer-close { padding: 0 8px; font-size: 23px; line-height: 1.3; }
+.html-viewer-note {
+  margin: 0;
+  padding: 5px 16px;
+  border-bottom: 1px solid var(--markdown-border);
+  font-size: 12px;
+}
+.html-viewer-panes { display: grid; flex: 1; min-height: 0; min-width: 0; grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
+.html-viewer-panes[data-mode="split"] {
+  grid-template-columns: minmax(0, var(--preview-fraction)) 9px minmax(0, var(--code-fraction));
+}
+.html-viewer-preview, .html-viewer-code { min-height: 0; min-width: 0; overflow: auto; }
+.html-preview-frame { display: block; width: 100%; height: 100%; border: 0; color-scheme: light; background: white; }
+.html-viewer-code .markdown-code { min-height: 100%; margin: 0; border: 0; border-radius: 0; }
+.html-viewer-code .markdown-code-actions { position: sticky; top: 0; background: var(--markdown-code-surface); }
+.html-viewer-separator {
+  cursor: col-resize;
+  background: var(--markdown-inline-code);
+  border-inline: 1px solid var(--markdown-border);
+  touch-action: none;
+}
+.html-viewer-separator:focus-visible, .html-viewer-separator:hover { background: var(--markdown-border); }
+.html-viewer-separator:active ~ *, .html-viewer-panes:has(.html-viewer-separator:active) iframe { pointer-events: none; }
+.html-viewer [hidden] { display: none; }
+
+@media (max-width: 680px) {
+  .html-viewer { width: calc(100vw - 16px); height: calc(100dvh - 16px); }
+  .html-viewer-header { gap: 6px 8px; padding: 8px; }
+  .html-viewer-panes[data-mode="split"] {
+    grid-template: minmax(0, var(--preview-fraction)) 9px minmax(0, var(--code-fraction)) / minmax(0, 1fr);
+  }
+  .html-viewer-separator { cursor: row-resize; border-inline: 0; border-block: 1px solid var(--markdown-border); }
+}

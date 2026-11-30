@@ -7,6 +7,10 @@ use include_dir::{include_dir, Dir};
 
 static WEB_ASSETS: Dir<'_> = include_dir!("$OUT_DIR/web_assets");
 
+const DOCUMENT_POLICY: &str = "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+const DIAGRAM_WORKER_POLICY: &str =
+    "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'";
+
 pub async fn serve(method: Method, uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     if path.starts_with("api/v1/") || path == "api/v1" {
@@ -29,10 +33,13 @@ pub async fn serve(method: Method, uri: Uri) -> Response {
 
     let mut response = Response::new(Body::from(file.contents()));
     let headers = response.headers_mut();
-    let content_type = mime_guess::from_path(file.path())
-        .first_or_octet_stream()
-        .as_ref()
-        .to_owned();
+    let content_type = match file.path().extension().and_then(|part| part.to_str()) {
+        Some("wasm") => "application/wasm".into(),
+        _ => mime_guess::from_path(file.path())
+            .first_or_octet_stream()
+            .as_ref()
+            .to_owned(),
+    };
     if let Ok(value) = HeaderValue::from_str(&content_type) {
         headers.insert(header::CONTENT_TYPE, value);
     }
@@ -44,11 +51,20 @@ pub async fn serve(method: Method, uri: Uri) -> Response {
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
+    let is_diagram_worker = file.path().parent() == Some(std::path::Path::new("assets"))
+        && file
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("mermaid.worker-") && name.ends_with(".js"));
+    let policy = if is_diagram_worker {
+        DIAGRAM_WORKER_POLICY
+    } else {
+        DOCUMENT_POLICY
+    };
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
-        ),
+        HeaderValue::from_static(policy),
     );
     if file.path() == std::path::Path::new("index.html") {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -70,6 +86,12 @@ mod tests {
         let response = serve(Method::GET, Uri::from_static("/conversations/123")).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let policy = response.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(policy.contains("worker-src 'self'"));
+        assert!(policy.contains("img-src 'self' data: blob:"));
+        assert!(!policy.contains("wasm-unsafe-eval"));
     }
 
     #[tokio::test]

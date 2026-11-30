@@ -18,6 +18,8 @@ fs2.workspace = true
 include_dir.workspace = true
 if-addrs.workspace = true
 mime_guess.workspace = true
+rustls = "0.23"
+rustls-pemfile = "2"
 tokio.workspace = true
 tokio-util.workspace = true
 url.workspace = true
@@ -25,8 +27,6 @@ uuid.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-rustls = "0.23"
-rustls-pemfile = "2"
 serde_json.workspace = true
 tempfile = "3"
 tokio.workspace = true

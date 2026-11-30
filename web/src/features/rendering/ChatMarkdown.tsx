@@ -3,6 +3,8 @@ import type { ComponentProps, ReactNode } from 'react';
 import Markdown from 'react-markdown';
 import type { ExtraProps } from 'react-markdown';
 import { CodeBlock } from './CodeBlock';
+import { HtmlBlockCard } from './HtmlBlockCard';
+import { MermaidBlock } from './MermaidBlock';
 import { collectFences } from './fences';
 import type { FenceBlock } from './fences';
 import { markdownPlugins, markdownUrl } from './markdown';
@@ -34,6 +36,11 @@ function MarkdownPre({ node, children }: ExtraProps & { children?: ReactNode }) 
   // mdast decodes the info string. Its code text ends in a synthetic LF when non-empty.
   const language = children.props.className?.split(/\s+/)[0]?.slice('language-'.length) || fence?.language || null;
   const source = fence?.source ?? (typeof code === 'string' ? code.replace(/\n$/, '') : '');
+  if (fence?.closed) {
+    const label = fence.language?.toLowerCase();
+    if (label === 'mermaid') return <MermaidBlock key={fence.id} source={fence.source} />;
+    if (label === 'html') return <HtmlBlockCard key={fence.id} source={fence.source} blockId={fence.id} />;
+  }
   return <CodeBlock key={fence?.id} source={source} language={language} complete={fence?.closed ?? false} />;
 }
 

@@ -19,7 +19,7 @@ use anychat_core::{
 use async_stream::stream;
 use axum::{
     extract::{Extension, Path, Query, Request, State},
-    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode, Version},
     middleware::{self, Next},
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -1591,7 +1591,7 @@ async fn validate_request(
     mut request: Request,
     next: Next,
 ) -> Response {
-    if !valid_host(request.headers(), &context.allowed_hosts) {
+    if !valid_host(&request, &context.allowed_hosts) {
         return secure_response(
             ApiError::new(
                 StatusCode::FORBIDDEN,
@@ -1767,11 +1767,29 @@ fn host_authority(host: &str, port: Option<u16>) -> String {
     }
 }
 
-fn valid_host(headers: &HeaderMap, allowed_hosts: &HashSet<String>) -> bool {
-    let Some(host) = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-    else {
+fn valid_host(request: &Request, allowed_hosts: &HashSet<String>) -> bool {
+    let mut values = request.headers().get_all(header::HOST).iter();
+    let host = match values.next().map(HeaderValue::to_str).transpose() {
+        Ok(host) => host,
+        Err(_) => return false,
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    let authority = request.uri().authority().map(|value| value.as_str());
+    if host
+        .zip(authority)
+        .is_some_and(|(host, authority)| !host.eq_ignore_ascii_case(authority))
+    {
+        return false;
+    }
+    // HTTP/2 uses :authority for requests without a Host header.
+    let effective_host = if request.version() == Version::HTTP_2 {
+        authority
+    } else {
+        host
+    };
+    let Some(host) = effective_host else {
         return false;
     };
     allowed_hosts
@@ -1856,7 +1874,9 @@ mod tests {
             ),
         ]);
 
-        assert!(valid_host(&headers, &context.allowed_hosts));
+        let mut request = Request::default();
+        *request.headers_mut() = headers.clone();
+        assert!(valid_host(&request, &context.allowed_hosts));
         assert_eq!(
             request_origin(&headers).as_deref(),
             Some("https://192.168.1.10:47383")
@@ -1866,9 +1886,17 @@ mod tests {
             Some(AccessScope::LanChat)
         );
 
-        let mut poisoned = headers;
-        poisoned.insert(header::HOST, HeaderValue::from_static("attacker.example"));
-        assert!(!valid_host(&poisoned, &context.allowed_hosts));
+        let bad_host = HeaderValue::from_static("unlisted.example");
+        request.headers_mut().insert(header::HOST, bad_host.clone());
+        assert!(!valid_host(&request, &context.allowed_hosts));
+
+        *request.version_mut() = Version::HTTP_2;
+        *request.uri_mut() = "https://192.168.1.10:47383/".parse().unwrap();
+        assert!(!valid_host(&request, &context.allowed_hosts));
+        request.headers_mut().remove(header::HOST);
+        assert!(valid_host(&request, &context.allowed_hosts));
+        *request.uri_mut() = "https://unlisted.example/".parse().unwrap();
+        assert!(!valid_host(&request, &context.allowed_hosts));
     }
 
     #[test]

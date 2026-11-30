@@ -250,7 +250,7 @@ impl Runtime {
 
         let tls_config = match config.tls {
             Some(files) => Some(
-                RustlsConfig::from_pem_file(&files.certificate, &files.private_key)
+                load_tls_config(&files)
                     .await
                     .map_err(|error| RuntimeError::Tls(error.to_string()))?,
             ),
@@ -515,6 +515,43 @@ fn spawn_plain_listener(
         task,
         tls_handle: None,
     })
+}
+
+async fn load_tls_config(files: &TlsFiles) -> io::Result<RustlsConfig> {
+    use rustls::pki_types::PrivateKeyDer;
+    use rustls_pemfile::Item;
+
+    let (certificate_pem, key_pem) = tokio::try_join!(
+        tokio::fs::read(&files.certificate),
+        tokio::fs::read(&files.private_key)
+    )?;
+    let certificates =
+        rustls_pemfile::certs(&mut certificate_pem.as_slice()).collect::<Result<Vec<_>, _>>()?;
+    let mut key = None;
+    for item in rustls_pemfile::read_all(&mut key_pem.as_slice()) {
+        let private_key = match item? {
+            Item::Pkcs1Key(value) => PrivateKeyDer::Pkcs1(value),
+            Item::Pkcs8Key(value) => PrivateKeyDer::Pkcs8(value),
+            Item::Sec1Key(value) => PrivateKeyDer::Sec1(value),
+            _ => continue,
+        };
+        if key.replace(private_key).is_some() {
+            return Err(io::Error::other("expected exactly one TLS private key"));
+        }
+    }
+    let key = key.ok_or_else(|| io::Error::other("TLS private key missing"))?;
+
+    // The workspace enables both AWS-LC and ring through different dependencies.
+    let mut config = rustls::ServerConfig::builder_with_provider(
+        rustls::crypto::aws_lc_rs::default_provider().into(),
+    )
+    .with_safe_default_protocol_versions()
+    .map_err(io::Error::other)?
+    .with_no_client_auth()
+    .with_single_cert(certificates, key)
+    .map_err(io::Error::other)?;
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(RustlsConfig::from_config(Arc::new(config)))
 }
 
 fn spawn_tls_listener(
@@ -1307,7 +1344,6 @@ mod tests {
 
     #[tokio::test]
     async fn service_tls_frontend_accepts_a_trusted_loopback_handshake() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let temporary = tempfile::tempdir().unwrap();
         let certificate_path = temporary.path().join("test-cert.pem");
         let key_path = temporary.path().join("test-key.pem");
@@ -1545,9 +1581,13 @@ mod tests {
         let port = url.port().unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certificate).unwrap();
-        let client = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let client = rustls::ClientConfig::builder_with_provider(
+            rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
         let server_name = rustls::pki_types::ServerName::try_from(host.to_owned()).unwrap();
         let stream = tokio::net::TcpStream::connect(format!("{host}:{port}"))

@@ -14,6 +14,9 @@ import { ContextDetails, ContextSettings } from './features/runs/ContextDetails'
 import { AssistantPreset, ChatPreferences, ChatSettings } from './features/runs/ChatSettings';
 import { ChatMarkdown } from './features/rendering/ChatMarkdown';
 import { CopyText } from './features/rendering/CopyText';
+import { HtmlArtifactViewer } from './features/rendering/HtmlArtifactViewer';
+import { HtmlArtifactContext, RenderThemeContext } from './features/rendering/RichContent';
+import type { OpenHtmlArtifact, RenderTheme } from './features/rendering/RichContent';
 import { ReasoningPanel, ReasoningDisclosure } from './features/runs/ReasoningPanel';
 import { useObservedRun } from './features/runs/useObservedRun';
 import { useChatDrafts } from './features/runs/useChatDrafts';
@@ -100,6 +103,16 @@ function App() {
   const [chatSettingsOpen, setChatSettingsOpen] = useState(false);
   const [preferences, setPreferences] = useState<ChatPreferences | null>(null);
   const [presentation, setPresentation] = useState<Pick<ChatPreferences, 'theme' | 'sendShortcut'>>({ theme: 'system', sendShortcut: 'enter' });
+  const [renderTheme, setRenderTheme] = useState<RenderTheme>('light');
+  const [htmlArtifact, setHtmlArtifact] = useState<OpenHtmlArtifact | null>(null);
+  const htmlActions = useMemo(() => ({
+    open: setHtmlArtifact,
+    release: (blockId: string, source: string, trigger: HTMLButtonElement) => setHtmlArtifact((current) =>
+      current?.blockId === blockId && current.source === source && current.trigger === trigger ? null : current),
+  }), []);
+  const closeHtml = useCallback(() => setHtmlArtifact(null), []);
+  const workspaceEpoch = session.status === 'ready' ? session.meta.epoch : null;
+  useLayoutEffect(closeHtml, [closeHtml, workspaceEpoch, selectedConversationId, settingsOpen]);
   const [presets, setPresets] = useState<AssistantPreset[]>([]);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [atBottom, setAtBottom] = useState(true);
@@ -258,8 +271,10 @@ function App() {
     const root = document.documentElement;
     const media = window.matchMedia('(prefers-color-scheme: dark)');
     const syncTheme = () => {
-      root.dataset.theme = presentation.theme === 'dark' ||
+      const theme = presentation.theme === 'dark' ||
         (presentation.theme === 'system' && media.matches) ? 'dark' : 'light';
+      root.dataset.theme = theme;
+      setRenderTheme(theme);
     };
     syncTheme();
     media.addEventListener('change', syncTheme);
@@ -811,6 +826,8 @@ function App() {
           }}
         />}
 
+        <RenderThemeContext.Provider value={renderTheme}>
+        <HtmlArtifactContext.Provider value={htmlActions}>
         <div className="message-scroll" ref={messageScroll} aria-label="对话记录" tabIndex={0} onScroll={(event) => {
           const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
           const atEnd = scrollHeight - scrollTop - clientHeight < 64;
@@ -905,6 +922,10 @@ function App() {
             </div>
           )}
         </div>
+
+        </HtmlArtifactContext.Provider>
+        </RenderThemeContext.Provider>
+        {htmlArtifact && <HtmlArtifactViewer key={htmlArtifact.blockId} artifact={htmlArtifact} onClose={closeHtml} />}
 
         <div className="composer-area">
           {!atBottom && !searchHit?.turnId && <button type="button" className="stop-button" onClick={() => {

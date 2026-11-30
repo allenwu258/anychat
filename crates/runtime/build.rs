@@ -9,6 +9,9 @@ fn main() -> io::Result<()> {
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("web_assets");
     println!("cargo:rerun-if-changed={}", source.display());
 
+    if output.is_dir() {
+        fs::remove_dir_all(&output)?;
+    }
     if source.is_dir() {
         copy_directory(&source, &output)?;
     } else if env::var("PROFILE").as_deref() == Ok("release") {
