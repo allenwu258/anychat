@@ -9,7 +9,7 @@
 ./scripts/verify-windows-release.ps1 -Archive target/windows-release/AnyChat-0.1.0-windows-x64.zip -Desktop -RequireSignature
 ```
 
-GitHub Actions 的 **Windows release candidate** 工作流在 Windows x64 检查源代码、构建并验证候选 ZIP。手动运行时开启 `sign`，在 `windows-signing` 环境提供 `ANYCHAT_WINDOWS_SIGNING_PFX_BASE64` 和 `ANYCHAT_WINDOWS_SIGNING_PASSWORD` 两个 secret 及 `ANYCHAT_WINDOWS_SIGNING_THUMBPRINT` 变量。Windows 信任签发链、签名证书与 RFC 3161 时间戳后，验签步骤才会通过。工作流输出下载制品和 `verification.json`。
+在本地 Windows 主机运行发布脚本。构建脚本生成候选 ZIP 和 SHA-256 校验文件，验证脚本将 `verification.json` 写到候选 ZIP 所在目录。验签检查 Windows 信任链和 RFC 3161 时间戳。
 
 验证脚本的 `-Performance` 参数使用合成中文数据，在临时工作区导入 1 万个会话和 10 万条可搜索记录。报告记录会话首屏及不同搜索词的首个请求耗时和 20 次采样的 p95。该采样包含回环 HTTP 和 JSON 解析。浏览器绘制、桌面冷启动和流式体验按下表另行记录。
 
