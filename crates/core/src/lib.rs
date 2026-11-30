@@ -8,10 +8,12 @@ use uuid::Uuid;
 mod chat;
 mod context;
 mod providers;
+mod search;
 mod workspace;
 
 pub use chat::*;
 pub use context::*;
+pub use search::*;
 pub use workspace::*;
 
 pub use providers::{

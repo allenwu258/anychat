@@ -16,6 +16,7 @@ import { AssistantPreset, ChatPreferences, ChatSettings } from './features/runs/
 import { CopyText, MessageMarkdown } from './features/runs/MessageMarkdown';
 import { useChatDrafts } from './features/runs/useChatDrafts';
 import { Page, WorkspaceNavigation, WorkspaceScope } from './features/workspace/WorkspaceNavigation';
+import { downloadMarkdown, SearchHit, WorkspaceSearch } from './features/workspace/WorkspaceSearch';
 
 type RuntimeMeta = {
   runtimeMode: 'desktop' | 'service';
@@ -73,6 +74,12 @@ function App() {
   const [olderTurns, setOlderTurns] = useState<ConversationTurn[]>([]);
   const [answerPages, setAnswerPages] = useState<Record<string, Page<RunSnapshot>>>({});
   const [pageLoading, setPageLoading] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchHit, setSearchHit] = useState<SearchHit | null>(null);
+  const [locatedRun, setLocatedRun] = useState<RunSnapshot | null>(null);
+  const [positionedHit, setPositionedHit] = useState<SearchHit | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const hitElement = useRef<HTMLElement>(null);
   const activeConversationId = useRef(selectedConversationId);
   activeConversationId.current = selectedConversationId;
   const headTurns = useRef<ConversationTurn[]>([]);
@@ -175,6 +182,7 @@ function App() {
   }, []);
 
   const openConversation = useCallback((id: string | null) => {
+    setSearchHit(null);
     const url = new URL(window.location.href);
     if (id) url.searchParams.set('conversation', id);
     else url.searchParams.delete('conversation');
@@ -182,6 +190,32 @@ function App() {
     activeConversationId.current = id;
     setSelectedConversationId(id);
   }, []);
+
+  function openSearchHit(hit: SearchHit) {
+    setError(null);
+    openConversation(hit.conversationId);
+    setSearchHit(hit);
+    if (hit.turnId) setAnswerViews((views) => {
+      const next = { ...views };
+      delete next[hit.turnId!];
+      return next;
+    });
+    setSearchOpen(false);
+    setSidebarOpen(false);
+  }
+
+  async function exportCurrentConversation() {
+    if (session.status !== 'ready' || !selectedConversationId || exporting) return;
+    setExporting(true);
+    setError(null);
+    try {
+      await downloadMarkdown(selectedConversationId, session.meta.epoch);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '导出失败');
+    } finally {
+      setExporting(false);
+    }
+  }
 
   const refreshProviderRoutes = useCallback(async () => {
     if (session.status !== 'ready') return;
@@ -297,15 +331,40 @@ function App() {
   }, [selectedConversationId]);
 
   useEffect(() => {
+    setLocatedRun(null);
+    setPositionedHit(null);
+    setTurns([]);
+    setOlderTurns([]);
+    setHistoryCursor(null);
+    headTurns.current = [];
+    olderPageLoaded.current = false;
+    followTail.current = !searchHit?.turnId;
+    setAtBottom(!searchHit?.turnId);
+  }, [searchHit]);
+
+  useLayoutEffect(() => {
+    if (!positionedHit?.turnId || positionedHit !== searchHit) return;
+    hitElement.current?.scrollIntoView({ block: 'center' });
+    hitElement.current?.focus({ preventScroll: true });
+  }, [positionedHit, searchHit]);
+
+  useEffect(() => {
     if (session.status !== 'ready' || !selectedConversationId) return;
     const controller = new AbortController();
-    void api<Page<ConversationTurn>>(
-      `/api/v1/conversations/${selectedConversationId}/turns`,
-      session.meta.epoch,
-      { signal: controller.signal },
-    )
-      .then((page) => {
+    const hit = searchHit?.conversationId === selectedConversationId ? searchHit : null;
+    const turnPath = '/api/v1/conversations/' + selectedConversationId + '/turns';
+    const path = hit?.turnId ? turnPath + '?aroundTurnId=' + encodeURIComponent(hit.turnId) : turnPath;
+    void Promise.all([
+      api<Page<ConversationTurn>>(path, session.meta.epoch, { signal: controller.signal }),
+      hit?.runId ? api<RunSnapshot>('/api/v1/runs/' + hit.runId, session.meta.epoch, { signal: controller.signal }) : Promise.resolve(null),
+    ])
+      .then(([page, run]) => {
         if (controller.signal.aborted) return;
+        if (hit && run && (run.conversationId !== hit.conversationId || run.turnId !== hit.turnId)) return;
+        if (hit) {
+          setLocatedRun(run);
+          setPositionedHit(hit);
+        }
         if (olderPageLoaded.current) {
           const start = page.items[0]?.turnNo;
           const previous = headTurns.current.filter((turn) => start !== undefined && turn.turnNo < start);
@@ -322,7 +381,7 @@ function App() {
         }
       });
     return () => controller.abort();
-  }, [session, selectedConversationId, reloadKey]);
+  }, [session, selectedConversationId, searchHit, reloadKey]);
 
   const activeRunId = selectedConversation?.activeRun?.runId;
   useEffect(() => {
@@ -533,6 +592,7 @@ function App() {
         };
       }
       pendingSends.current.delete(conversationId);
+      setSearchHit(null);
       if (input.kind === 'send' && pending.draftVersion !== undefined) {
         await acceptDraft(conversationId, input.text, pending.draftVersion);
       }
@@ -670,6 +730,7 @@ function App() {
         <button className="new-chat-button" disabled={busy} onClick={() => void createConversation()}>
           <span aria-hidden="true">＋</span> 新建对话
         </button>
+        <button className="sidebar-settings-button" type="button" onClick={() => setSearchOpen(true)}>搜索对话</button>
         {session.meta.accessScope === 'local_admin' && <button className="sidebar-settings-button" onClick={() => setSettingsOpen(true)}>
           <span aria-hidden="true">⚙</span> Provider 与模型
         </button>}
@@ -707,7 +768,7 @@ function App() {
         <header className="conversation-header">
           <button type="button" className="sidebar-toggle secondary-button" aria-expanded={sidebarOpen} aria-controls="conversation-sidebar" onClick={() => setSidebarOpen((open) => !open)}>会话</button>
           <div className="conversation-title-block">
-            <h1>{selectedConversation?.title ?? '新对话'}</h1>
+            <h1 className={searchHit?.kind === 'title' ? 'search-highlight' : undefined}>{selectedConversation?.title ?? '新对话'}</h1>
           </div>
           <label className="model-route-picker">
             <span className="model-dot" />
@@ -727,8 +788,17 @@ function App() {
           {session.meta.accessScope === 'local_admin' && selectedConversation && !selectedConversation.archived && <button className="text-button" aria-expanded={contextSettingsOpen} onClick={() => setContextSettingsOpen((open) => !open)}>对话上下文</button>}
           {session.meta.accessScope === 'local_admin' && <button className="text-button" aria-expanded={chatSettingsOpen} onClick={() => setChatSettingsOpen((open) => !open)}>聊天设置</button>}
           {session.meta.accessScope === 'local_admin' && <button className="header-settings-button" aria-label="Provider 设置" onClick={() => setSettingsOpen(true)}>⚙</button>}
+          {session.meta.accessScope === 'local_admin' && selectedConversation && <button type="button" className="text-button" disabled={exporting} onClick={() => void exportCurrentConversation()}>
+            {exporting ? '正在导出…' : '导出 Markdown'}
+          </button>}
         </header>
 
+        {searchOpen && <WorkspaceSearch epoch={session.meta.epoch} scope={scope} folderId={folderId}
+          initialArchived={scope === 'archive' || archivedFolder} onOpen={openSearchHit} onClose={() => setSearchOpen(false)} />}
+        {searchHit?.turnId && <div className="search-location">
+          <span>正在查看搜索命中</span>
+          <button className="secondary-button" type="button" onClick={() => setSearchHit(null)}>返回最新消息</button>
+        </div>}
         {error && <div className="inline-error" role="alert">{error}</div>}
         {chatSettingsOpen && <ChatSettings epoch={session.meta.epoch} models={modelRoutes} presets={presets} preferences={preferences} onChange={() => setReloadKey((key) => key + 1)} />}
         {contextSettingsOpen && selectedConversation && !selectedConversation.archived && session.meta.accessScope === 'local_admin' && <ContextSettings
@@ -763,13 +833,18 @@ function App() {
                 const byId = new Map((answers?.items ?? []).map((run) => [run.runId, run]));
                 for (const run of turn.runs) byId.set(run.runId, run);
                 if (observed) byId.set(observed.runId, observed);
+                if (locatedRun?.turnId === turn.id) byId.set(locatedRun.runId, locatedRun);
                 const versions = [...byId.values()].sort((left, right) => left.attemptNo - right.attemptNo);
-                const visibleId = answerViews[turn.id] ?? (!observed || isTerminal(observed.state) ? savedRun?.runId : observed.runId);
+                const located = searchHit?.turnId === turn.id && positionedHit === searchHit;
+                const visibleId = answerViews[turn.id] ?? (located ? searchHit.runId : null) ?? (!observed || isTerminal(observed.state) ? savedRun?.runId : observed.runId);
                 const visibleRun = observed?.runId === visibleId ? observed : versions.find((run) => run.runId === visibleId) ?? savedRun;
-                const latest = index === visibleTurns.length - 1 && !selectedConversation?.archived;
+                const latest = index === visibleTurns.length - 1 && !selectedConversation?.archived && !searchHit?.turnId;
+                const userMatch = located && searchHit.kind === 'user';
+                const answerMatch = located && visibleRun?.runId === searchHit.runId;
                 return (
                   <article className="turn-group" key={turn.id}>
-                    <div className="user-message">
+                    <div className={userMatch ? 'user-message search-highlight' : 'user-message'}
+                      ref={userMatch ? (element) => { hitElement.current = element; } : undefined} tabIndex={userMatch ? -1 : undefined}>
                       <div className="message-avatar user-avatar">你</div>
                       <div className="message-content">
                         <span className="message-author">你</span>
@@ -778,7 +853,8 @@ function App() {
                       </div>
                     </div>
                     {visibleRun && (
-                      <div className="assistant-message">
+                      <div className={answerMatch ? 'assistant-message search-highlight' : 'assistant-message'}
+                        ref={answerMatch ? (element) => { hitElement.current = element; } : undefined} tabIndex={answerMatch ? -1 : undefined}>
                         <div className="message-avatar assistant-avatar">✳</div>
                         <div className="message-content">
                           <span className="message-author">{visibleRun.modelName ?? '助手'}</span>
@@ -821,7 +897,7 @@ function App() {
         </div>
 
         <div className="composer-area">
-          {!atBottom && <button type="button" className="stop-button" onClick={() => {
+          {!atBottom && !searchHit?.turnId && <button type="button" className="stop-button" onClick={() => {
             followTail.current = true;
             setAtBottom(true);
             if (messageScroll.current) messageScroll.current.scrollTop = messageScroll.current.scrollHeight;

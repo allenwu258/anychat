@@ -386,7 +386,7 @@ impl RunService for Infrastructure {
                 .bind(turn_id.to_string()).bind(conversation_id.to_string()).bind(turn_no).bind(&input).bind(now)
                 .execute(transaction.connection()).await.map_err(run_storage_error)?;
             sqlx::query("INSERT INTO search_documents (conversation_id, turn_id, kind, normalized_text, activity_at) VALUES (?, ?, 'user', ?, ?)")
-                .bind(conversation_id.to_string()).bind(turn_id.to_string()).bind(input.to_lowercase()).bind(now)
+                .bind(conversation_id.to_string()).bind(turn_id.to_string()).bind(crate::search::normalize_search(&input)).bind(now)
                 .execute(transaction.connection()).await.map_err(run_storage_error)?;
         }
         sqlx::query("INSERT INTO runs (id, conversation_id, turn_id, attempt_no, client_request_id, request_kind, request_digest, model_id, provider_id, prepared_call_json, system_prompt, input_plan_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
@@ -431,7 +431,7 @@ impl RunService for Infrastructure {
                 .await
                 .map_err(run_storage_error)?;
             sqlx::query("UPDATE search_documents SET normalized_text = ?, activity_at = ? WHERE conversation_id = ? AND kind = 'title'")
-                .bind(title.to_lowercase())
+                .bind(crate::search::normalize_search(&title))
                 .bind(now)
                 .bind(conversation_id.to_string())
                 .execute(transaction.connection())
@@ -545,12 +545,12 @@ impl RunService for Infrastructure {
 
 impl Infrastructure {
     pub(crate) async fn recover_interrupted_runs(&self) -> Result<(), crate::InfrastructureError> {
-        let run_ids = sqlx::query_scalar::<_, String>(
-            "SELECT id FROM runs WHERE state IN ('queued', 'running') ORDER BY created_at, id",
+        let run_ids = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT id, conversation_id, turn_id FROM runs WHERE state IN ('queued', 'running') ORDER BY created_at, id",
         )
         .fetch_all(&self.pool)
         .await?;
-        for run_id in run_ids {
+        for (run_id, conversation_id, turn_id) in run_ids {
             let mut transaction = self.begin_write().await?;
             let chunks = sqlx::query_scalar::<_, String>(
                 "SELECT text_delta FROM run_chunks WHERE run_id = ? ORDER BY revision",
@@ -560,13 +560,25 @@ impl Infrastructure {
             .await?;
             let body = chunks.concat();
             let now = unix_time_millis()?;
-            sqlx::query("UPDATE runs SET state = 'interrupted', body = ?, revision = revision + 1, updated_at = ?, finished_at = ? WHERE id = ? AND state IN ('queued', 'running')")
-                .bind(body)
+            let result = sqlx::query("UPDATE runs SET state = 'interrupted', body = ?, revision = revision + 1, updated_at = ?, finished_at = ? WHERE id = ? AND state IN ('queued', 'running')")
+                .bind(&body)
                 .bind(now)
                 .bind(now)
                 .bind(&run_id)
                 .execute(transaction.connection())
                 .await?;
+            if result.rows_affected() == 0 {
+                continue;
+            }
+            crate::search::index_answer(
+                transaction.connection(),
+                &conversation_id,
+                &turn_id,
+                &run_id,
+                &body,
+                now,
+            )
+            .await?;
             sqlx::query("DELETE FROM run_chunks WHERE run_id = ?")
                 .bind(run_id)
                 .execute(transaction.connection())
@@ -972,16 +984,17 @@ impl Infrastructure {
                 .execute(transaction.connection())
                 .await
                 .map_err(run_storage_error)?;
-            sqlx::query("INSERT INTO search_documents (conversation_id, turn_id, run_id, kind, normalized_text, activity_at) VALUES (?, ?, ?, 'assistant', ?, ?)")
-                .bind(current.conversation_id.to_string())
-                .bind(current.turn_id.to_string())
-                .bind(run_id.to_string())
-                .bind(body.to_lowercase())
-                .bind(now)
-                .execute(transaction.connection())
-                .await
-                .map_err(run_storage_error)?;
         }
+        crate::search::index_answer(
+            transaction.connection(),
+            &current.conversation_id.to_string(),
+            &current.turn_id.to_string(),
+            &run_id.to_string(),
+            &body,
+            now,
+        )
+        .await
+        .map_err(run_storage_error)?;
         sqlx::query("UPDATE conversations SET version = version + 1, updated_at = ?, last_activity_at = ? WHERE id = ?")
             .bind(now)
             .bind(now)

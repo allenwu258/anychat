@@ -21,6 +21,7 @@ mod history;
 mod provider_transport;
 mod providers;
 mod runs;
+mod search;
 mod workspace;
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
@@ -179,6 +180,7 @@ impl Infrastructure {
             page_key: Uuid::new_v4(),
         };
         infrastructure.recover_interrupted_runs().await?;
+        infrastructure.initialize_search_projection().await?;
         infrastructure.clean_startup_credential_queue().await;
         Ok(infrastructure)
     }
@@ -456,7 +458,7 @@ mod tests {
         .fetch_one(infrastructure.pool())
         .await
         .unwrap();
-        assert_eq!(migration_version, 1);
+        assert_eq!(migration_version, 2);
 
         let preset_count = sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM assistant_presets WHERE workspace_id = ? AND name = ?",

@@ -179,6 +179,7 @@ impl Runtime {
         )
         .with_run_service(Arc::new(infrastructure.clone()))
         .with_workspace_service(Arc::new(infrastructure.clone()))
+        .with_search_service(Arc::new(infrastructure.clone()))
         .with_provider_service(Arc::new(infrastructure.clone()));
         let router = app_router(api_context.clone());
         let shutdown = CancellationToken::new();
@@ -271,6 +272,7 @@ impl Runtime {
         )
         .with_run_service(Arc::new(infrastructure.clone()))
         .with_workspace_service(Arc::new(infrastructure.clone()))
+        .with_search_service(Arc::new(infrastructure.clone()))
         .with_provider_service(Arc::new(infrastructure.clone()))
         .with_stream_limit(stream_limit.clone());
         let frontend_context = ApiContext::new(
@@ -281,6 +283,7 @@ impl Runtime {
         )
         .with_run_service(Arc::new(infrastructure.clone()))
         .with_workspace_service(Arc::new(infrastructure.clone()))
+        .with_search_service(Arc::new(infrastructure.clone()))
         .with_provider_service(Arc::new(infrastructure.clone()))
         .with_stream_limit(stream_limit)
         .with_secure_transport(secure_transport);

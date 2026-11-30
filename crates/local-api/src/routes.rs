@@ -15,6 +15,7 @@ use anychat_core::{
     FolderDeleteRequest, FolderDetails, FolderListQuery, FolderUpdate, FolderWrite, Page,
     PageQuery, TurnListQuery, TurnPage, WorkspaceError, WorkspaceService,
 };
+use anychat_core::{SearchHit, SearchQuery, SearchService};
 use async_stream::stream;
 use axum::{
     extract::{Extension, Path, Query, Request, State},
@@ -54,6 +55,7 @@ pub struct ApiContext {
     pub runs: Option<std::sync::Arc<dyn RunService>>,
     pub providers: Option<std::sync::Arc<dyn ProviderService>>,
     workspace: Option<Arc<dyn WorkspaceService>>,
+    search: Option<Arc<dyn SearchService>>,
     stream_limit: Arc<Semaphore>,
     allowed_origins: HashSet<String>,
     allowed_hosts: HashSet<String>,
@@ -80,6 +82,7 @@ impl ApiContext {
             runs: None,
             providers: None,
             workspace: None,
+            search: None,
             stream_limit: Arc::new(Semaphore::new(if entry == ApiEntry::Desktop {
                 4
             } else {
@@ -98,6 +101,11 @@ impl ApiContext {
 
     pub fn with_workspace_service(mut self, workspace: Arc<dyn WorkspaceService>) -> Self {
         self.workspace = Some(workspace);
+        self
+    }
+
+    pub fn with_search_service(mut self, search: Arc<dyn SearchService>) -> Self {
+        self.search = Some(search);
         self
     }
 
@@ -438,6 +446,11 @@ pub fn routes(context: ApiContext) -> Router {
         )
         .route("/api/v1/models/{model_id}/test", post(test_model))
         .route("/api/v1/workspace/events", get(workspace_events))
+        .route("/api/v1/search", get(search_workspace))
+        .route(
+            "/api/v1/conversations/{conversation_id}/export",
+            get(export_conversation),
+        )
         .route("/api/v1/folders", get(list_folders).post(create_folder))
         .route(
             "/api/v1/folders/{id}",
@@ -998,6 +1011,59 @@ fn workspace(context: &ApiContext) -> Result<&dyn WorkspaceService, ApiError> {
         .workspace
         .as_deref()
         .ok_or_else(|| ApiError::from_workspace(WorkspaceError::Storage("not configured".into())))
+}
+
+fn search_service(context: &ApiContext) -> Result<&dyn SearchService, ApiError> {
+    context
+        .search
+        .as_deref()
+        .ok_or_else(|| ApiError::from_workspace(WorkspaceError::Storage("not configured".into())))
+}
+
+async fn search_workspace(
+    State(context): State<ApiContext>,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<Page<SearchHit>>, ApiError> {
+    search_service(&context)?
+        .search(query)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_workspace)
+}
+
+async fn export_conversation(
+    State(context): State<ApiContext>,
+    Path(id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    let export = search_service(&context)?
+        .export_markdown(id)
+        .await
+        .map_err(ApiError::from_workspace)?;
+    let filename: String = url::form_urlencoded::byte_serialize(export.filename.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20");
+    let disposition =
+        format!("attachment; filename=\"conversation-{id}.md\"; filename*=UTF-8''{filename}");
+    let stream = async_stream::try_stream! {
+        use std::pin::pin;
+        use std::future::poll_fn;
+        let mut stream = pin!(export.stream);
+        while let Some(part) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+            let data = part?;
+            yield axum::body::Bytes::from(data);
+        }
+    };
+    let stream: std::pin::Pin<
+        Box<dyn Stream<Item = Result<axum::body::Bytes, WorkspaceError>> + Send>,
+    > = Box::pin(stream);
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/markdown; charset=utf-8"),
+            (header::CONTENT_DISPOSITION, disposition.as_str()),
+        ],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response())
 }
 
 async fn get_conversation(

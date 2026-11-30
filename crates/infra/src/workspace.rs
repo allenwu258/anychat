@@ -459,7 +459,7 @@ pub(crate) async fn write_title_index(
     activity: i64,
 ) -> Result<(), WorkspaceError> {
     sqlx::query("INSERT INTO search_documents (conversation_id, kind, normalized_text, activity_at) VALUES (?, 'title', ?, ?) ON CONFLICT(conversation_id) WHERE kind = 'title' DO UPDATE SET normalized_text = excluded.normalized_text, activity_at = excluded.activity_at")
-        .bind(id.to_string()).bind(title.to_lowercase()).bind(activity).execute(connection).await.map_err(storage)?;
+        .bind(id.to_string()).bind(crate::search::normalize_search(title)).bind(activity).execute(connection).await.map_err(storage)?;
     Ok(())
 }
 

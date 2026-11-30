@@ -86,6 +86,12 @@ export type ApiErrorBody = {
 const sessionTokenKey = 'anychat.sessionToken';
 
 export async function api<T>(path: string, epoch: string, init: RequestInit = {}): Promise<T> {
+  const response = await apiResponse(path, epoch, init);
+  if (response.status === 204) return undefined as T;
+  return (await response.json()) as T;
+}
+
+export async function apiResponse(path: string, epoch: string, init: RequestInit = {}): Promise<Response> {
   const token = window.sessionStorage.getItem(sessionTokenKey);
   if (!token) throw new Error('本地会话已失效，请重新授权。');
 
@@ -99,8 +105,7 @@ export async function api<T>(path: string, epoch: string, init: RequestInit = {}
     const error = (await response.json().catch(() => null)) as ApiErrorBody | null;
     throw new ApiError(error?.message ?? '请求未能完成，请重试。', response.status, error?.code, error?.details);
   }
-  if (response.status === 204) return undefined as T;
-  return (await response.json()) as T;
+  return response;
 }
 
 export async function watchRun(

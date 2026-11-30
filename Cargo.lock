@@ -52,6 +52,7 @@ name = "anychat-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures-core",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -76,6 +77,7 @@ name = "anychat-infra"
 version = "0.1.0"
 dependencies = [
  "anychat-core",
+ "async-stream",
  "async-trait",
  "base64 0.22.1",
  "futures-util",
@@ -91,6 +93,7 @@ dependencies = [
  "tokio-util",
  "unicode-casefold",
  "unicode-normalization",
+ "unicode-segmentation",
  "url",
  "uuid",
  "windows-sys 0.61.2",
