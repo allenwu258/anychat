@@ -5,10 +5,20 @@ use anychat_core::{
 use sqlx::{sqlite::SqliteRow, Row, SqliteConnection};
 use uuid::Uuid;
 
+use crate::workspace::{clean_label, load_conversation, require_folder, write_title_index};
 use crate::{
     runs::{bump_data_version, read_optional_id, run_storage_error},
     unix_time_millis, Infrastructure, MAX_RUN_TEXT_BYTES,
 };
+use anychat_core::WorkspaceError;
+
+fn workspace_error(error: WorkspaceError) -> RunError {
+    match error {
+        WorkspaceError::NotFound => RunError::NotFound,
+        WorkspaceError::InvalidInput => RunError::InvalidRequest,
+        other => run_storage_error(other),
+    }
+}
 
 const PRESET_COLUMNS: &str = "id, name, system_prompt, default_model_id, params_json, version";
 
@@ -19,7 +29,7 @@ pub(crate) fn builtin_preset_id(workspace_id: Uuid) -> Uuid {
 impl Infrastructure {
     pub(crate) async fn read_chat_draft(&self, id: Uuid) -> Result<Draft, RunError> {
         let mut read = self.pool.acquire().await.map_err(run_storage_error)?;
-        draft(&mut read, self.workspace_info().id, id).await
+        draft(&mut read, self.workspace_info().id, id, true).await
     }
 
     pub(crate) async fn write_chat_draft(
@@ -31,7 +41,7 @@ impl Infrastructure {
             return Err(RunError::InvalidRequest);
         }
         let mut write = self.begin_write().await.map_err(run_storage_error)?;
-        let current = draft(write.connection(), self.workspace_info().id, id).await?;
+        let current = draft(write.connection(), self.workspace_info().id, id, false).await?;
         if current.version != update.expected_version {
             return Err(RunError::DraftConflict(current));
         }
@@ -165,25 +175,49 @@ impl Infrastructure {
         update: ConversationRouteUpdate,
     ) -> Result<ConversationRoute, RunError> {
         if update.expected_version < 1
-            || (update.preset_id.flatten().is_some() && update.model_id.is_some())
+            || (update.preset_id.flatten().is_some()
+                && (update.model_id.is_some()
+                    || update.system_prompt.is_some()
+                    || update.params.is_some()))
+            || update.history_turn_limit.is_some_and(|limit| limit > 256)
+            || update
+                .system_prompt
+                .as_deref()
+                .is_some_and(|text| !valid_text(text))
+            || update.params.is_some_and(|params| !params.is_valid())
         {
             return Err(RunError::InvalidRequest);
         }
         let workspace = self.workspace_info().id;
         let mut write = self.begin_write().await.map_err(run_storage_error)?;
-        let row = sqlx::query("SELECT version, model_id, preset_id, system_prompt, params_json FROM conversations WHERE workspace_id = ? AND id = ? AND archived_at IS NULL")
-            .bind(workspace.to_string()).bind(id.to_string()).fetch_optional(write.connection()).await
-            .map_err(run_storage_error)?.ok_or(RunError::NotFound)?;
-        let version: i64 = row.try_get("version").map_err(run_storage_error)?;
-        if version != update.expected_version {
+        let current = load_conversation(write.connection(), workspace, id)
+            .await
+            .map_err(workspace_error)?;
+        if current.version != update.expected_version {
             return Err(RunError::VersionConflict);
         }
-        let previous_model = read_optional_id(&row, "model_id")?;
-        let previous_preset = read_optional_id(&row, "preset_id")?;
+        if update.archived == Some(true) && current.active_run.is_some() {
+            return Err(RunError::RunActive);
+        }
+        let row = sqlx::query("SELECT system_prompt, params_json, history_turn_limit FROM conversations WHERE workspace_id = ? AND id = ?")
+            .bind(workspace.to_string()).bind(id.to_string()).fetch_optional(write.connection()).await
+            .map_err(run_storage_error)?.ok_or(RunError::NotFound)?;
+        let previous_model = current.model_id;
+        let previous_preset = current.preset_id;
         let mut model_id = update.model_id.unwrap_or(previous_model);
         let preset_id = update.preset_id.unwrap_or(previous_preset);
-        let mut system_prompt: String = row.try_get("system_prompt").map_err(run_storage_error)?;
-        let mut params_json: String = row.try_get("params_json").map_err(run_storage_error)?;
+        let old_prompt: String = row.try_get("system_prompt").map_err(run_storage_error)?;
+        let old_params: String = row.try_get("params_json").map_err(run_storage_error)?;
+        let old_limit: u32 = row
+            .try_get("history_turn_limit")
+            .map_err(run_storage_error)?;
+        let mut system_prompt = update.system_prompt.unwrap_or_else(|| old_prompt.clone());
+        let mut params_json = update
+            .params
+            .map(|params| serde_json::to_string(&params))
+            .transpose()
+            .map_err(run_storage_error)?
+            .unwrap_or_else(|| old_params.clone());
         let applied = if let Some(preset_id) = update.preset_id.flatten() {
             let selected = preset(write.connection(), workspace, preset_id).await?;
             if let Some(default_model_id) = selected.default_model_id {
@@ -198,21 +232,51 @@ impl Infrastructure {
         if model_id != previous_model {
             validate_model(write.connection(), workspace, model_id).await?;
         }
-        let changed = applied || model_id != previous_model || preset_id != previous_preset;
+        let title = update
+            .title
+            .as_deref()
+            .map(|title| clean_label(title, 200))
+            .transpose()
+            .map_err(workspace_error)?
+            .unwrap_or(current.title.clone());
+        let folder_id = update.folder_id.unwrap_or(current.folder_id);
+        if folder_id != current.folder_id {
+            require_folder(write.connection(), workspace, folder_id)
+                .await
+                .map_err(workspace_error)?;
+        }
+        let pinned = update.pinned.unwrap_or(current.pinned);
+        let archived = update.archived.unwrap_or(current.archived);
+        let history_limit = update.history_turn_limit.unwrap_or(old_limit);
+        let changed = applied
+            || model_id != previous_model
+            || preset_id != previous_preset
+            || folder_id != current.folder_id
+            || pinned != current.pinned
+            || archived != current.archived
+            || update.title.is_some()
+            || system_prompt != old_prompt
+            || params_json != old_params
+            || history_limit != old_limit;
         if changed {
-            sqlx::query("UPDATE conversations SET model_id = ?, preset_id = ?, system_prompt = ?, params_json = ?, version = version + 1, updated_at = ? WHERE id = ?")
+            let now = unix_time_millis().map_err(run_storage_error)?;
+            sqlx::query("UPDATE conversations SET model_id = ?, preset_id = ?, system_prompt = ?, params_json = ?, history_turn_limit = ?, title = ?, title_source = CASE WHEN ? THEN 'manual' ELSE title_source END, folder_id = ?, pinned = ?, archived_at = CASE WHEN ? THEN COALESCE(archived_at, ?) ELSE NULL END, version = version + 1, updated_at = ? WHERE id = ?")
                 .bind(model_id.map(|id| id.to_string())).bind(preset_id.map(|id| id.to_string()))
-                .bind(system_prompt).bind(params_json).bind(unix_time_millis().map_err(run_storage_error)?)
+                .bind(system_prompt).bind(params_json).bind(history_limit).bind(&title).bind(update.title.is_some())
+                .bind(folder_id.map(|id| id.to_string())).bind(pinned).bind(archived).bind(now).bind(now)
                 .bind(id.to_string()).execute(write.connection()).await.map_err(run_storage_error)?;
+            if title != current.title {
+                write_title_index(write.connection(), id, &title, current.last_activity_at)
+                    .await
+                    .map_err(workspace_error)?;
+            }
             bump_data_version(write.connection()).await?;
         }
+        let value = load_conversation(write.connection(), workspace, id)
+            .await
+            .map_err(workspace_error)?;
         write.commit().await.map_err(run_storage_error)?;
-        Ok(ConversationRoute {
-            id,
-            version: version + i64::from(changed),
-            model_id,
-            preset_id,
-        })
+        Ok(value)
     }
 
     pub(crate) async fn read_chat_preferences(&self) -> Result<ChatPreferences, RunError> {
@@ -282,9 +346,10 @@ async fn draft(
     connection: &mut SqliteConnection,
     workspace: Uuid,
     id: Uuid,
+    include_archived: bool,
 ) -> Result<Draft, RunError> {
-    let (body, version, updated_at) = sqlx::query_as::<_, (String, i64, Option<i64>)>("SELECT COALESCE(d.body, ''), COALESCE(d.version, 0), d.updated_at FROM conversations c LEFT JOIN drafts d ON d.conversation_id = c.id WHERE c.workspace_id = ? AND c.id = ? AND c.archived_at IS NULL")
-        .bind(workspace.to_string()).bind(id.to_string()).fetch_optional(connection).await.map_err(run_storage_error)?.ok_or(RunError::NotFound)?;
+    let (body, version, updated_at) = sqlx::query_as::<_, (String, i64, Option<i64>)>("SELECT COALESCE(d.body, ''), COALESCE(d.version, 0), d.updated_at FROM conversations c LEFT JOIN drafts d ON d.conversation_id = c.id WHERE c.workspace_id = ? AND c.id = ? AND (? OR c.archived_at IS NULL)")
+        .bind(workspace.to_string()).bind(id.to_string()).bind(include_archived).fetch_optional(connection).await.map_err(run_storage_error)?.ok_or(RunError::NotFound)?;
     Ok(Draft {
         conversation_id: id,
         body,
@@ -341,7 +406,7 @@ async fn preferences(
     })
 }
 
-async fn validate_model(
+pub(crate) async fn validate_model(
     connection: &mut SqliteConnection,
     workspace: Uuid,
     model: Option<Uuid>,
@@ -363,13 +428,16 @@ fn valid_text(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anychat_core::{RunRequest, RunService};
+    use anychat_core::{RunRequest, RunService, WorkspaceService};
 
     #[tokio::test]
     async fn send_clears_only_its_draft_and_replay_preserves_newer_edits() {
         let temporary = tempfile::tempdir().unwrap();
         let service = Infrastructure::open(temporary.path()).await.unwrap();
-        let conversation = service.create_conversation().await.unwrap();
+        let conversation = service
+            .create_conversation_in(Default::default())
+            .await
+            .unwrap();
         let id = conversation.id;
         assert_eq!(service.get_draft(id).await.unwrap().version, 0);
         let save = |expected_version, body: &str| DraftUpdate {
@@ -425,7 +493,10 @@ mod tests {
             .unwrap();
         assert_eq!(service.get_draft(id).await.unwrap().body, latest.body);
         service.stop_run(second.run_id).await.unwrap();
-        let empty = service.create_conversation().await.unwrap();
+        let empty = service
+            .create_conversation_in(Default::default())
+            .await
+            .unwrap();
         let direct = service
             .accept_run(
                 empty.id,
@@ -455,7 +526,10 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let service = Infrastructure::open(temporary.path()).await.unwrap();
         assert!(service.list_presets().await.unwrap()[0].builtin);
-        let conversation = service.create_conversation().await.unwrap();
+        let conversation = service
+            .create_conversation_in(Default::default())
+            .await
+            .unwrap();
         let initial = service
             .save_preset(
                 None,
@@ -479,6 +553,7 @@ mod tests {
                     expected_version: conversation.version,
                     model_id: None,
                     preset_id: Some(Some(initial.id)),
+                    ..Default::default()
                 },
             )
             .await
@@ -507,7 +582,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            service.list_conversations().await.unwrap()[0].preset_id,
+            service
+                .get_conversation(conversation.id)
+                .await
+                .unwrap()
+                .preset_id,
             None
         );
         assert_eq!(

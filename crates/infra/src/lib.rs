@@ -17,9 +17,11 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 mod chat;
+mod history;
 mod provider_transport;
 mod providers;
 mod runs;
+mod workspace;
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
@@ -99,6 +101,7 @@ pub struct Infrastructure {
     run_cancellations: Arc<StdMutex<HashMap<Uuid, RunCancellation>>>,
     provider_http: reqwest::Client,
     credential_cache: Arc<StdMutex<HashMap<Uuid, String>>>,
+    page_key: Uuid,
 }
 
 #[derive(Debug, Clone)]
@@ -173,6 +176,7 @@ impl Infrastructure {
             run_cancellations: Arc::new(StdMutex::new(HashMap::new())),
             provider_http,
             credential_cache: Arc::new(StdMutex::new(HashMap::new())),
+            page_key: Uuid::new_v4(),
         };
         infrastructure.recover_interrupted_runs().await?;
         infrastructure.clean_startup_credential_queue().await;

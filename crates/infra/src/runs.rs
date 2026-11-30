@@ -4,10 +4,9 @@ use std::{
 };
 
 use anychat_core::{
-    plan_context, ActiveRun, AnswerSelection, ContextCandidate, ContextHistory, ContextItem,
-    ContextPlan, ConversationContext, ConversationContextUpdate, ConversationSummary,
-    ConversationTurn, GenerationParams, RunContext, RunError, RunEvent, RunEventKind, RunRequest,
-    RunService, RunSnapshot, RunUsage, SelectedAnswer,
+    plan_context, AnswerSelection, ContextCandidate, ContextHistory, ContextItem, ContextPlan,
+    ConversationContext, ConversationContextUpdate, GenerationParams, RunContext, RunError,
+    RunEvent, RunEventKind, RunRequest, RunService, RunSnapshot, RunUsage, SelectedAnswer,
 };
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
@@ -73,145 +72,6 @@ impl RunService for Infrastructure {
                 .await
                 .map_err(run_storage_error)?;
         u64::try_from(version).map_err(|error| RunError::Storage(error.to_string()))
-    }
-
-    async fn list_conversations(&self) -> Result<Vec<ConversationSummary>, RunError> {
-        let rows = sqlx::query(
-            "SELECT c.id, c.title, c.version, c.created_at, c.updated_at, r.id, r.state, r.revision, c.model_id, c.preset_id FROM conversations c LEFT JOIN runs r ON r.id = (SELECT active.id FROM runs active WHERE active.conversation_id = c.id AND active.state IN ('queued', 'running') LIMIT 1) WHERE c.workspace_id = ? AND c.archived_at IS NULL ORDER BY c.last_activity_at DESC, c.id DESC",
-        )
-        .bind(self.workspace_info().id.to_string())
-        .fetch_all(&self.pool)
-        .await
-        .map_err(run_storage_error)?;
-        rows.into_iter()
-            .map(|row| {
-                let active_id: Option<String> = row.try_get(5).map_err(run_storage_error)?;
-                let active_state: Option<String> = row.try_get(6).map_err(run_storage_error)?;
-                let active_revision: Option<i64> = row.try_get(7).map_err(run_storage_error)?;
-                let active_run = match (active_id, active_state, active_revision) {
-                    (Some(id), Some(state), Some(revision)) => Some(ActiveRun {
-                        run_id: Uuid::parse_str(&id)
-                            .map_err(|error| RunError::Storage(error.to_string()))?,
-                        state,
-                        revision,
-                    }),
-                    _ => None,
-                };
-                Ok(ConversationSummary {
-                    id: Uuid::parse_str(&row.try_get::<String, _>(0).map_err(run_storage_error)?)
-                        .map_err(|error| RunError::Storage(error.to_string()))?,
-                    title: row.try_get(1).map_err(run_storage_error)?,
-                    version: row.try_get(2).map_err(run_storage_error)?,
-                    created_at: row.try_get(3).map_err(run_storage_error)?,
-                    updated_at: row.try_get(4).map_err(run_storage_error)?,
-                    active_run,
-                    model_id: read_optional_id(&row, "model_id")?,
-                    preset_id: read_optional_id(&row, "preset_id")?,
-                })
-            })
-            .collect()
-    }
-
-    async fn list_turns(&self, conversation_id: Uuid) -> Result<Vec<ConversationTurn>, RunError> {
-        let owns_conversation = sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM conversations WHERE id = ? AND workspace_id = ?",
-        )
-        .bind(conversation_id.to_string())
-        .bind(self.workspace_info().id.to_string())
-        .fetch_one(&self.pool)
-        .await
-        .map_err(run_storage_error)?;
-        if owns_conversation == 0 {
-            return Err(RunError::NotFound);
-        }
-        let rows = sqlx::query("SELECT t.id, t.turn_no, t.user_text, t.selected_run_id, r.id, r.turn_id, r.conversation_id, r.attempt_no, r.state, r.dispatch_state, r.revision, r.body, r.error_code, r.created_at, r.started_at, r.finished_at, r.finish_reason, r.usage_json, json_extract(r.prepared_call_json, '$.modelName') AS model_name FROM turns t LEFT JOIN runs r ON r.turn_id = t.id WHERE t.conversation_id = ? ORDER BY t.turn_no, r.attempt_no")
-            .bind(conversation_id.to_string())
-            .fetch_all(&self.pool)
-            .await
-            .map_err(run_storage_error)?;
-        let mut turns = Vec::<ConversationTurn>::new();
-        for row in rows {
-            let turn_id = Uuid::parse_str(&row.try_get::<String, _>(0).map_err(run_storage_error)?)
-                .map_err(|error| RunError::Storage(error.to_string()))?;
-            if turns.last().is_none_or(|turn| turn.id != turn_id) {
-                let selected_run_id: Option<String> = row.try_get(3).map_err(run_storage_error)?;
-                turns.push(ConversationTurn {
-                    id: turn_id,
-                    turn_no: row.try_get(1).map_err(run_storage_error)?,
-                    user_text: row.try_get(2).map_err(run_storage_error)?,
-                    selected_run_id: selected_run_id
-                        .map(|id| Uuid::parse_str(&id))
-                        .transpose()
-                        .map_err(|error| RunError::Storage(error.to_string()))?,
-                    runs: Vec::new(),
-                });
-            }
-            let Some(run_id) = row
-                .try_get::<Option<String>, _>(4)
-                .map_err(run_storage_error)?
-            else {
-                continue;
-            };
-            let run_id =
-                Uuid::parse_str(&run_id).map_err(|error| RunError::Storage(error.to_string()))?;
-            let body: Option<String> = row.try_get(11).map_err(run_storage_error)?;
-            turns
-                .last_mut()
-                .expect("the turn row was added above")
-                .runs
-                .push(RunSnapshot {
-                    run_id,
-                    turn_id: Uuid::parse_str(
-                        &row.try_get::<String, _>(5).map_err(run_storage_error)?,
-                    )
-                    .map_err(|error| RunError::Storage(error.to_string()))?,
-                    conversation_id: Uuid::parse_str(
-                        &row.try_get::<String, _>(6).map_err(run_storage_error)?,
-                    )
-                    .map_err(|error| RunError::Storage(error.to_string()))?,
-                    attempt_no: row.try_get(7).map_err(run_storage_error)?,
-                    state: row.try_get(8).map_err(run_storage_error)?,
-                    dispatch_state: row.try_get(9).map_err(run_storage_error)?,
-                    revision: row.try_get(10).map_err(run_storage_error)?,
-                    text: body.unwrap_or_default(),
-                    error_code: row.try_get(12).map_err(run_storage_error)?,
-                    finish_reason: row.try_get(16).map_err(run_storage_error)?,
-                    usage: read_run_usage(&row).map_err(run_storage_error)?,
-                    model_name: row.try_get("model_name").map_err(run_storage_error)?,
-                    created_at: row.try_get(13).map_err(run_storage_error)?,
-                    started_at: row.try_get(14).map_err(run_storage_error)?,
-                    finished_at: row.try_get(15).map_err(run_storage_error)?,
-                });
-        }
-        Ok(turns)
-    }
-
-    async fn list_turn_runs(&self, turn_id: Uuid) -> Result<Vec<RunSnapshot>, RunError> {
-        let mut read = self.pool.begin().await.map_err(run_storage_error)?;
-        let exists = sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM turns t JOIN conversations c ON c.id = t.conversation_id WHERE t.id = ? AND c.workspace_id = ? AND c.archived_at IS NULL)")
-            .bind(turn_id.to_string()).bind(self.workspace_info().id.to_string())
-            .fetch_one(&mut *read).await.map_err(run_storage_error)?;
-        if !exists {
-            return Err(RunError::NotFound);
-        }
-        let ids = sqlx::query_scalar::<_, String>(
-            "SELECT id FROM runs WHERE turn_id = ? ORDER BY attempt_no",
-        )
-        .bind(turn_id.to_string())
-        .fetch_all(&mut *read)
-        .await
-        .map_err(run_storage_error)?;
-        let mut runs = Vec::with_capacity(ids.len());
-        for id in ids {
-            let snapshot =
-                load_run_snapshot(&mut read, Uuid::parse_str(&id).map_err(run_storage_error)?)
-                    .await
-                    .map_err(run_storage_error)?
-                    .ok_or(RunError::NotFound)?;
-            runs.push(snapshot);
-        }
-        read.commit().await.map_err(run_storage_error)?;
-        Ok(runs)
     }
 
     async fn select_answer(
@@ -366,54 +226,6 @@ impl RunService for Infrastructure {
         }
         write.commit().await.map_err(run_storage_error)?;
         Ok(context)
-    }
-
-    async fn create_conversation(&self) -> Result<ConversationSummary, RunError> {
-        let id = Uuid::new_v4();
-        let now = unix_time_millis().map_err(|error| RunError::Storage(error.to_string()))?;
-        let mut transaction = self.begin_write().await.map_err(run_storage_error)?;
-        let model_id = sqlx::query_scalar::<_, Option<String>>(
-            "SELECT default_model_id FROM settings WHERE workspace_id = ?",
-        )
-        .bind(self.workspace_info().id.to_string())
-        .fetch_one(transaction.connection())
-        .await
-        .map_err(run_storage_error)?;
-        sqlx::query("INSERT INTO conversations (id, workspace_id, title, model_id, created_at, updated_at, last_activity_at) VALUES (?, ?, '新对话', ?, ?, ?, ?)")
-            .bind(id.to_string())
-            .bind(self.workspace_info().id.to_string())
-            .bind(&model_id)
-            .bind(now)
-            .bind(now)
-            .bind(now)
-            .execute(transaction.connection())
-            .await
-            .map_err(run_storage_error)?;
-        sqlx::query("INSERT INTO search_documents (conversation_id, kind, normalized_text, activity_at) VALUES (?, 'title', '新对话', ?)")
-            .bind(id.to_string())
-            .bind(now)
-            .execute(transaction.connection())
-            .await
-            .map_err(run_storage_error)?;
-        sqlx::query("UPDATE workspaces SET data_version = data_version + 1 WHERE singleton = 1")
-            .execute(transaction.connection())
-            .await
-            .map_err(run_storage_error)?;
-        transaction.commit().await.map_err(run_storage_error)?;
-        Ok(ConversationSummary {
-            id,
-            title: "新对话".into(),
-            version: 1,
-            created_at: now,
-            updated_at: now,
-            active_run: None,
-            model_id: model_id
-                .as_deref()
-                .map(Uuid::parse_str)
-                .transpose()
-                .map_err(run_storage_error)?,
-            preset_id: None,
-        })
     }
 
     async fn accept_run(
@@ -1214,7 +1026,7 @@ impl Infrastructure {
     }
 }
 
-async fn load_run_snapshot(
+pub(crate) async fn load_run_snapshot(
     connection: &mut SqliteConnection,
     run_id: Uuid,
 ) -> Result<Option<RunSnapshot>, sqlx::Error> {
@@ -1426,6 +1238,7 @@ fn is_terminal(state: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anychat_core::WorkspaceService;
 
     fn request(client_request_id: Uuid, text: &str) -> RunRequest {
         RunRequest {
@@ -1461,7 +1274,10 @@ mod tests {
         let service = Infrastructure::open(&temporary.path().join("workspace"))
             .await
             .unwrap();
-        let conversation = service.create_conversation().await.unwrap();
+        let conversation = service
+            .create_conversation_in(Default::default())
+            .await
+            .unwrap();
         let request = request(Uuid::new_v4(), "解释本地优先架构");
         let accepted = service
             .accept_run(conversation.id, request.clone())
@@ -1544,7 +1360,10 @@ mod tests {
         let service = Infrastructure::open(&temporary.path().join("workspace"))
             .await
             .unwrap();
-        let conversation = service.create_conversation().await.unwrap();
+        let conversation = service
+            .create_conversation_in(Default::default())
+            .await
+            .unwrap();
         let accepted = service
             .accept_run(
                 conversation.id,
@@ -1608,7 +1427,10 @@ mod tests {
         let service = Infrastructure::open(&temporary.path().join("workspace"))
             .await
             .unwrap();
-        let conversation = service.create_conversation().await.unwrap();
+        let conversation = service
+            .create_conversation_in(Default::default())
+            .await
+            .unwrap();
         let provider = service
             .create_provider(ProviderWrite {
                 preset_id: None,
@@ -1672,7 +1494,10 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let workspace = temporary.path().join("workspace");
         let service = Infrastructure::open(&workspace).await.unwrap();
-        let conversation = service.create_conversation().await.unwrap();
+        let conversation = service
+            .create_conversation_in(Default::default())
+            .await
+            .unwrap();
         let run_id = Uuid::new_v4();
         let turn_id = Uuid::new_v4();
         let request_id = Uuid::new_v4();

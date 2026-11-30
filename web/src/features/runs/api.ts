@@ -13,6 +13,10 @@ export type ConversationSummary = {
   activeRun: ActiveRun | null;
   modelId: string | null;
   presetId: string | null;
+  folderId: string | null;
+  pinned: boolean;
+  archived: boolean;
+  lastActivityAt: number;
 };
 
 export type RunSnapshot = {
@@ -39,6 +43,7 @@ export type ConversationTurn = {
   userText: string;
   selectedRunId: string | null;
   runs: RunSnapshot[];
+  runCount: number;
 };
 
 export type AcceptedRun = {

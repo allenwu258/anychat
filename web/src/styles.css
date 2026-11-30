@@ -233,6 +233,21 @@ button { cursor: pointer; }
 .chat-shell { height: 100dvh; min-height: 0; overflow: hidden; }
 .chat-shell .sidebar, .conversation-panel { min-height: 0; }
 .conversation-list { overflow-y: auto; }
+.workspace-navigation { display: grid; gap: 4px; padding-bottom: 8px; border-bottom: 1px solid #ffffff24; }
+.workspace-tabs, .workspace-breadcrumbs, .workspace-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+.workspace-tabs button, .workspace-breadcrumbs button, .workspace-actions button, .workspace-action, .workspace-move button {
+  padding: 4px 6px; border: 1px solid transparent; border-radius: 5px; color: #dce8df; background: transparent; font-size: 11px;
+}
+.workspace-tabs button[aria-pressed="true"], .workspace-navigation button:hover, .workspace-action:hover { background: #ffffff19; }
+.workspace-archive-filter, .workspace-conversation-actions { padding: 4px 6px; color: #c4d5ca; font-size: 11px; }
+.workspace-archive-filter { display: flex; align-items: center; gap: 5px; }
+.workspace-conversation-actions summary { cursor: pointer; }
+.workspace-conversation-actions .workspace-actions { margin-top: 4px; }
+.workspace-move { padding: 5px; border: 1px solid #ffffff30; border-radius: 7px; }
+.workspace-destination { display: flex; flex-wrap: wrap; gap: 3px; }
+.workspace-destination p, .workspace-operation-error { flex-basis: 100%; margin: 3px; font-size: 11px; overflow-wrap: anywhere; }
+.workspace-operation-error { color: #ffd2bb; }
+.history-more { align-self: center; }
 .conversation-header { gap: 12px; padding-inline: clamp(16px, 3vw, 45px); flex-wrap: wrap; justify-content: flex-start; }
 .conversation-title-block { flex: 1 1 140px; min-width: 0; }
 .conversation-header h1 { margin: 0; }

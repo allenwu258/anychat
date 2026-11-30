@@ -10,6 +10,11 @@ use anychat_core::{
     AssistantPreset, ChatPreferences, ChatPreferencesUpdate, ConversationRoute,
     ConversationRouteUpdate, Draft, DraftUpdate, PresetUpdate,
 };
+use anychat_core::{
+    ConversationCreate, ConversationListQuery, ConversationSummary, Folder, FolderDeletePreview,
+    FolderDeleteRequest, FolderDetails, FolderListQuery, FolderUpdate, FolderWrite, Page,
+    PageQuery, TurnListQuery, TurnPage, WorkspaceError, WorkspaceService,
+};
 use async_stream::stream;
 use axum::{
     extract::{Extension, Path, Query, Request, State},
@@ -48,6 +53,7 @@ pub struct ApiContext {
     pub runtime_mode: &'static str,
     pub runs: Option<std::sync::Arc<dyn RunService>>,
     pub providers: Option<std::sync::Arc<dyn ProviderService>>,
+    workspace: Option<Arc<dyn WorkspaceService>>,
     stream_limit: Arc<Semaphore>,
     allowed_origins: HashSet<String>,
     allowed_hosts: HashSet<String>,
@@ -73,6 +79,7 @@ impl ApiContext {
             runtime_mode,
             runs: None,
             providers: None,
+            workspace: None,
             stream_limit: Arc::new(Semaphore::new(if entry == ApiEntry::Desktop {
                 4
             } else {
@@ -86,6 +93,11 @@ impl ApiContext {
 
     pub fn with_run_service(mut self, runs: std::sync::Arc<dyn RunService>) -> Self {
         self.runs = Some(runs);
+        self
+    }
+
+    pub fn with_workspace_service(mut self, workspace: Arc<dyn WorkspaceService>) -> Self {
+        self.workspace = Some(workspace);
         self
     }
 
@@ -143,6 +155,54 @@ pub struct ApiError {
 }
 
 impl ApiError {
+    fn from_workspace(error: WorkspaceError) -> Self {
+        let (status, code, message) = match error {
+            WorkspaceError::NotFound => (
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                "找不到指定的目录、对话或轮次。",
+            ),
+            WorkspaceError::VersionConflict => (
+                StatusCode::CONFLICT,
+                "VERSION_CONFLICT",
+                "内容已更新，请刷新后重试。",
+            ),
+            WorkspaceError::NameConflict => (
+                StatusCode::CONFLICT,
+                "FOLDER_NAME_CONFLICT",
+                "目标目录下已有同名文件夹。",
+            ),
+            WorkspaceError::FolderCycle => (
+                StatusCode::CONFLICT,
+                "FOLDER_CYCLE",
+                "不能将文件夹移入自身或其子目录。",
+            ),
+            WorkspaceError::ConfirmationInvalid => (
+                StatusCode::CONFLICT,
+                "FOLDER_PREVIEW_CHANGED",
+                "删除预览已失效，请重新确认。",
+            ),
+            WorkspaceError::RunActive => {
+                (StatusCode::CONFLICT, "RUN_ACTIVE", "请先停止当前生成任务。")
+            }
+            WorkspaceError::InvalidCursor => (
+                StatusCode::BAD_REQUEST,
+                "INVALID_CURSOR",
+                "分页已失效，请刷新列表。",
+            ),
+            WorkspaceError::InvalidInput => (
+                StatusCode::BAD_REQUEST,
+                "INVALID_REQUEST",
+                "目录、对话或分页参数无效。",
+            ),
+            WorkspaceError::Storage(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "STORAGE_UNAVAILABLE",
+                "工作区存储暂不可用。",
+            ),
+        };
+        Self::new(status, code, message)
+    }
     fn new(status: StatusCode, code: &'static str, message: &'static str) -> Self {
         Self {
             status,
@@ -378,13 +438,24 @@ pub fn routes(context: ApiContext) -> Router {
         )
         .route("/api/v1/models/{model_id}/test", post(test_model))
         .route("/api/v1/workspace/events", get(workspace_events))
+        .route("/api/v1/folders", get(list_folders).post(create_folder))
+        .route(
+            "/api/v1/folders/{id}",
+            get(get_folder).patch(update_folder).delete(delete_folder),
+        )
+        .route(
+            "/api/v1/folders/{id}/delete-preview",
+            get(folder_delete_preview),
+        )
         .route(
             "/api/v1/conversations",
             get(list_conversations).post(create_conversation),
         )
         .route(
             "/api/v1/conversations/{conversation_id}",
-            axum::routing::patch(set_conversation_route),
+            get(get_conversation)
+                .patch(set_conversation_route)
+                .delete(delete_conversation),
         )
         .route(
             "/api/v1/conversations/{conversation_id}/draft",
@@ -881,33 +952,143 @@ fn run_service(context: &ApiContext) -> Result<&std::sync::Arc<dyn RunService>, 
 
 async fn list_conversations(
     State(context): State<ApiContext>,
-) -> Result<Json<Vec<anychat_core::ConversationSummary>>, ApiError> {
-    run_service(&context)?
-        .list_conversations()
+    Query(query): Query<ConversationListQuery>,
+) -> Result<Json<Page>, ApiError> {
+    workspace(&context)?
+        .list_conversations_page(query)
         .await
         .map(Json)
-        .map_err(ApiError::from_run)
+        .map_err(ApiError::from_workspace)
 }
 
 async fn create_conversation(
     State(context): State<ApiContext>,
+    Extension(claims): Extension<SessionClaims>,
+    request: Option<Json<ConversationCreate>>,
 ) -> Result<(StatusCode, Json<anychat_core::ConversationSummary>), ApiError> {
-    run_service(&context)?
-        .create_conversation()
+    let Json(request) = request.unwrap_or_default();
+    if claims.scope == AccessScope::LanChat && request.title.is_some() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "SCOPE_FORBIDDEN",
+            "Only the folder and model can be specified on creation.",
+        ));
+    }
+    workspace(&context)?
+        .create_conversation_in(request)
         .await
         .map(|conversation| (StatusCode::CREATED, Json(conversation)))
-        .map_err(ApiError::from_run)
+        .map_err(ApiError::from_workspace)
 }
 
 async fn list_turns(
     State(context): State<ApiContext>,
     Path(conversation_id): Path<Uuid>,
-) -> Result<Json<Vec<anychat_core::ConversationTurn>>, ApiError> {
-    run_service(&context)?
-        .list_turns(conversation_id)
+    Query(query): Query<TurnListQuery>,
+) -> Result<Json<TurnPage>, ApiError> {
+    workspace(&context)?
+        .page_turns(conversation_id, query)
         .await
         .map(Json)
-        .map_err(ApiError::from_run)
+        .map_err(ApiError::from_workspace)
+}
+
+fn workspace(context: &ApiContext) -> Result<&dyn WorkspaceService, ApiError> {
+    context
+        .workspace
+        .as_deref()
+        .ok_or_else(|| ApiError::from_workspace(WorkspaceError::Storage("not configured".into())))
+}
+
+async fn get_conversation(
+    State(context): State<ApiContext>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ConversationSummary>, ApiError> {
+    workspace(&context)?
+        .get_conversation(id)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_workspace)
+}
+
+async fn delete_conversation(
+    State(context): State<ApiContext>,
+    Path(id): Path<Uuid>,
+    Json(request): Json<ExpectedVersionRequest>,
+) -> Result<StatusCode, ApiError> {
+    workspace(&context)?
+        .delete_conversation(id, request.expected_version)
+        .await
+        .map_err(ApiError::from_workspace)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_folders(
+    State(context): State<ApiContext>,
+    Query(query): Query<FolderListQuery>,
+) -> Result<Json<Page<Folder>>, ApiError> {
+    workspace(&context)?
+        .list_folders(query)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_workspace)
+}
+
+async fn get_folder(
+    State(context): State<ApiContext>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<FolderDetails>, ApiError> {
+    workspace(&context)?
+        .get_folder(id)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_workspace)
+}
+
+async fn create_folder(
+    State(context): State<ApiContext>,
+    Json(input): Json<FolderWrite>,
+) -> Result<(StatusCode, Json<Folder>), ApiError> {
+    workspace(&context)?
+        .create_folder(input)
+        .await
+        .map(|folder| (StatusCode::CREATED, Json(folder)))
+        .map_err(ApiError::from_workspace)
+}
+
+async fn update_folder(
+    State(context): State<ApiContext>,
+    Path(id): Path<Uuid>,
+    Json(input): Json<FolderUpdate>,
+) -> Result<Json<Folder>, ApiError> {
+    workspace(&context)?
+        .update_folder(id, input)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_workspace)
+}
+
+async fn folder_delete_preview(
+    State(context): State<ApiContext>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<FolderDeletePreview>, ApiError> {
+    workspace(&context)?
+        .folder_delete_preview(id)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_workspace)
+}
+
+async fn delete_folder(
+    State(context): State<ApiContext>,
+    Path(id): Path<Uuid>,
+    Json(input): Json<FolderDeleteRequest>,
+) -> Result<StatusCode, ApiError> {
+    workspace(&context)?
+        .delete_folder(id, input)
+        .await
+        .map_err(ApiError::from_workspace)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn get_draft(
@@ -984,11 +1165,19 @@ async fn set_conversation_route(
     Path(id): Path<Uuid>,
     Json(update): Json<ConversationRouteUpdate>,
 ) -> Result<Json<ConversationRoute>, ApiError> {
-    if claims.scope == AccessScope::LanChat && update.preset_id.is_some() {
+    if claims.scope == AccessScope::LanChat
+        && (update.preset_id.is_some()
+            || update.folder_id.is_some()
+            || update.pinned.is_some()
+            || update.archived.is_some()
+            || update.system_prompt.is_some()
+            || update.params.is_some()
+            || update.history_turn_limit.is_some())
+    {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "SCOPE_FORBIDDEN",
-            "Preset selection requires local administration.",
+            "Only the conversation title and model can be changed over LAN.",
         ));
     }
     run_service(&context)?
@@ -1022,12 +1211,13 @@ async fn update_chat_preferences(
 async fn list_turn_runs(
     State(context): State<ApiContext>,
     Path(turn_id): Path<Uuid>,
-) -> Result<Json<Vec<RunSnapshot>>, ApiError> {
-    run_service(&context)?
-        .list_turn_runs(turn_id)
+    Query(query): Query<PageQuery>,
+) -> Result<Json<Page<RunSnapshot>>, ApiError> {
+    workspace(&context)?
+        .page_turn_runs(turn_id, query)
         .await
         .map(Json)
-        .map_err(ApiError::from_run)
+        .map_err(ApiError::from_workspace)
 }
 
 async fn select_answer(

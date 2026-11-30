@@ -178,6 +178,7 @@ impl Runtime {
             [origin.clone()],
         )
         .with_run_service(Arc::new(infrastructure.clone()))
+        .with_workspace_service(Arc::new(infrastructure.clone()))
         .with_provider_service(Arc::new(infrastructure.clone()));
         let router = app_router(api_context.clone());
         let shutdown = CancellationToken::new();
@@ -269,6 +270,7 @@ impl Runtime {
             [backend_origin.clone()],
         )
         .with_run_service(Arc::new(infrastructure.clone()))
+        .with_workspace_service(Arc::new(infrastructure.clone()))
         .with_provider_service(Arc::new(infrastructure.clone()))
         .with_stream_limit(stream_limit.clone());
         let frontend_context = ApiContext::new(
@@ -278,6 +280,7 @@ impl Runtime {
             frontend_origins.clone(),
         )
         .with_run_service(Arc::new(infrastructure.clone()))
+        .with_workspace_service(Arc::new(infrastructure.clone()))
         .with_provider_service(Arc::new(infrastructure.clone()))
         .with_stream_limit(stream_limit)
         .with_secure_transport(secure_transport);
@@ -1084,7 +1087,7 @@ mod tests {
             "HTTP/1.1 200",
         )
         .await;
-        assert_eq!(attempts.as_array().unwrap().len(), 2);
+        assert_eq!(attempts["items"].as_array().unwrap().len(), 2);
         version = request("GET", task_context.clone(), Value::Null, "HTTP/1.1 200").await
             ["version"]
             .clone();

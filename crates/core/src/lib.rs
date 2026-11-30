@@ -8,9 +8,11 @@ use uuid::Uuid;
 mod chat;
 mod context;
 mod providers;
+mod workspace;
 
 pub use chat::*;
 pub use context::*;
+pub use workspace::*;
 
 pub use providers::{
     provider_presets, provider_protocols, CatalogCandidate, CatalogRefreshResult, ModelRecord,
@@ -79,6 +81,13 @@ pub struct ConversationSummary {
     pub model_id: Option<Uuid>,
     #[serde(default)]
     pub preset_id: Option<Uuid>,
+    #[serde(default)]
+    pub folder_id: Option<Uuid>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub archived: bool,
+    pub last_activity_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
@@ -161,6 +170,7 @@ pub struct ConversationTurn {
     pub user_text: String,
     pub selected_run_id: Option<Uuid>,
     pub runs: Vec<RunSnapshot>,
+    pub run_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
@@ -220,6 +230,62 @@ pub enum RunError {
     DraftConflict(Draft),
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum WorkspaceError {
+    #[error("invalid or stale cursor")]
+    InvalidCursor,
+    #[error("workspace resource was not found")]
+    NotFound,
+    #[error("resource version does not match")]
+    VersionConflict,
+    #[error("a folder with this name already exists")]
+    NameConflict,
+    #[error("a folder cannot contain itself or one of its ancestors")]
+    FolderCycle,
+    #[error("the folder delete confirmation is invalid or expired")]
+    ConfirmationInvalid,
+    #[error("the conversation has an active run")]
+    RunActive,
+    #[error("invalid workspace input")]
+    InvalidInput,
+    #[error("workspace storage failed: {0}")]
+    Storage(String),
+}
+
+#[async_trait]
+pub trait WorkspaceService: Send + Sync {
+    async fn list_folders(&self, query: FolderListQuery) -> Result<Page<Folder>, WorkspaceError>;
+    async fn get_folder(&self, id: Uuid) -> Result<FolderDetails, WorkspaceError>;
+    async fn create_folder(&self, input: FolderWrite) -> Result<Folder, WorkspaceError>;
+    async fn update_folder(&self, id: Uuid, input: FolderUpdate) -> Result<Folder, WorkspaceError>;
+    async fn folder_delete_preview(&self, id: Uuid) -> Result<FolderDeletePreview, WorkspaceError>;
+    async fn delete_folder(
+        &self,
+        id: Uuid,
+        input: FolderDeleteRequest,
+    ) -> Result<(), WorkspaceError>;
+    async fn list_conversations_page(
+        &self,
+        query: ConversationListQuery,
+    ) -> Result<Page, WorkspaceError>;
+    async fn get_conversation(&self, id: Uuid) -> Result<ConversationSummary, WorkspaceError>;
+    async fn create_conversation_in(
+        &self,
+        input: ConversationCreate,
+    ) -> Result<ConversationSummary, WorkspaceError>;
+    async fn page_turns(&self, id: Uuid, query: TurnListQuery) -> Result<TurnPage, WorkspaceError>;
+    async fn page_turn_runs(
+        &self,
+        id: Uuid,
+        query: PageQuery,
+    ) -> Result<Page<RunSnapshot>, WorkspaceError>;
+    async fn delete_conversation(
+        &self,
+        id: Uuid,
+        expected_version: i64,
+    ) -> Result<(), WorkspaceError>;
+}
+
 #[async_trait]
 pub trait RunService: Send + Sync {
     async fn get_draft(&self, id: Uuid) -> Result<Draft, RunError>;
@@ -242,9 +308,6 @@ pub trait RunService: Send + Sync {
         update: ChatPreferencesUpdate,
     ) -> Result<ChatPreferences, RunError>;
     async fn data_version(&self) -> Result<u64, RunError>;
-    async fn list_conversations(&self) -> Result<Vec<ConversationSummary>, RunError>;
-    async fn list_turns(&self, conversation_id: Uuid) -> Result<Vec<ConversationTurn>, RunError>;
-    async fn list_turn_runs(&self, turn_id: Uuid) -> Result<Vec<RunSnapshot>, RunError>;
     async fn select_answer(
         &self,
         turn_id: Uuid,
@@ -257,7 +320,6 @@ pub trait RunService: Send + Sync {
         id: Uuid,
         update: ConversationContextUpdate,
     ) -> Result<ConversationContext, RunError>;
-    async fn create_conversation(&self) -> Result<ConversationSummary, RunError>;
     async fn accept_run(
         &self,
         conversation_id: Uuid,

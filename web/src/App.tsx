@@ -15,6 +15,7 @@ import { ContextDetails, ContextSettings } from './features/runs/ContextDetails'
 import { AssistantPreset, ChatPreferences, ChatSettings } from './features/runs/ChatSettings';
 import { CopyText, MessageMarkdown } from './features/runs/MessageMarkdown';
 import { useChatDrafts } from './features/runs/useChatDrafts';
+import { Page, WorkspaceNavigation, WorkspaceScope } from './features/workspace/WorkspaceNavigation';
 
 type RuntimeMeta = {
   runtimeMode: 'desktop' | 'service';
@@ -60,7 +61,22 @@ const sessionTokenKey = 'anychat.sessionToken';
 function App() {
   const [session, setSession] = useState<SessionState>({ status: 'starting' });
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
-  const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null);
+  const [selectedConversationId, setSelectedConversationId] = useState<string | null>(
+    () => new URLSearchParams(window.location.search).get('conversation'),
+  );
+  const [selectedDetail, setSelectedDetail] = useState<ConversationSummary | null>(null);
+  const [scope, setScope] = useState<WorkspaceScope>('all');
+  const [folderId, setFolderId] = useState<string | null>(null);
+  const [archivedFolder, setArchivedFolder] = useState(false);
+  const [conversationCursor, setConversationCursor] = useState<string | null>(null);
+  const [historyCursor, setHistoryCursor] = useState<string | null>(null);
+  const [olderTurns, setOlderTurns] = useState<ConversationTurn[]>([]);
+  const [answerPages, setAnswerPages] = useState<Record<string, Page<RunSnapshot>>>({});
+  const [pageLoading, setPageLoading] = useState(false);
+  const activeConversationId = useRef(selectedConversationId);
+  activeConversationId.current = selectedConversationId;
+  const headTurns = useRef<ConversationTurn[]>([]);
+  const olderPageLoaded = useRef(false);
   const [turns, setTurns] = useState<ConversationTurn[]>([]);
   const [observedRunId, setObservedRunId] = useState<string | null>(null);
   const [runSnapshot, setRunSnapshot] = useState<RunSnapshot | null>(null);
@@ -97,7 +113,6 @@ function App() {
         const fragment = new URLSearchParams(window.location.hash.slice(1));
         const ticket = fragment.get('ticket');
         if (ticket) {
-          window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
           const response = await fetch('/api/v1/bootstrap', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -109,6 +124,7 @@ function App() {
           }
           const bootstrap = (await response.json()) as BootstrapResponse;
           window.sessionStorage.setItem(sessionTokenKey, bootstrap.sessionToken);
+          window.history.replaceState(null, '', window.location.pathname + window.location.search);
         }
 
         const token = window.sessionStorage.getItem(sessionTokenKey);
@@ -137,32 +153,35 @@ function App() {
       }
     }
 
-    void initialize();
+    queueMicrotask(() => { if (!controller.signal.aborted) void initialize(); });
     return () => controller.abort();
   }, []);
 
-  const refreshConversations = useCallback(async (createWhenEmpty = true) => {
-    if (session.status !== 'ready') return;
-    const loaded = await api<ConversationSummary[]>('/api/v1/conversations', session.meta.epoch);
-    if (loaded.length === 0 && createWhenEmpty) {
-      const created = await api<ConversationSummary>('/api/v1/conversations', session.meta.epoch, {
-        method: 'POST',
-        body: JSON.stringify({}),
-      });
-      setConversations([created]);
-      setSelectedConversationId(created.id);
-      return;
-    }
-    if (loaded.length === 0) {
-      setConversations([]);
-      setSelectedConversationId(null);
-      return;
-    }
-    setConversations(loaded);
-    setSelectedConversationId((current) =>
-      current && loaded.some((conversation) => conversation.id === current) ? current : loaded[0].id,
-    );
-  }, [session]);
+  const conversationQuery = useMemo(() => {
+    const query = new URLSearchParams({ scope: scope === 'archive' ? 'all' : scope,
+      archived: String(scope === 'archive' || ((scope === 'folder' || scope === 'root') && archivedFolder)) });
+    if (scope === 'folder' && folderId) query.set('folderId', folderId);
+    return query.toString();
+  }, [scope, folderId, archivedFolder]);
+  const currentConversationQuery = useRef(conversationQuery);
+  currentConversationQuery.current = conversationQuery;
+
+  const navigateWorkspace = useCallback((scope: WorkspaceScope, id?: string) => {
+    setScope(scope);
+    setFolderId(id ?? null);
+    setArchivedFolder(false);
+    setConversationCursor(null);
+    setConversations([]);
+  }, []);
+
+  const openConversation = useCallback((id: string | null) => {
+    const url = new URL(window.location.href);
+    if (id) url.searchParams.set('conversation', id);
+    else url.searchParams.delete('conversation');
+    window.history.replaceState(null, '', url);
+    activeConversationId.current = id;
+    setSelectedConversationId(id);
+  }, []);
 
   const refreshProviderRoutes = useCallback(async () => {
     if (session.status !== 'ready') return;
@@ -223,23 +242,49 @@ function App() {
   useEffect(() => {
     if (session.status !== 'ready') return;
     const controller = new AbortController();
-    void refreshConversations().catch((loadError) => {
+    void api<Page<ConversationSummary>>('/api/v1/conversations?' + conversationQuery, session.meta.epoch, { signal: controller.signal }).then((page) => {
+      if (controller.signal.aborted) return;
+      setConversations(page.items);
+      setConversationCursor(page.nextCursor);
+      if (!activeConversationId.current && page.items[0]) openConversation(page.items[0].id);
+    }).catch((loadError) => {
       if (!controller.signal.aborted) {
         setError(loadError instanceof Error ? loadError.message : '无法加载会话。');
       }
     });
     return () => controller.abort();
-  }, [session.status, session.status === 'ready' ? session.meta.epoch : '', reloadKey, refreshConversations]);
+  }, [session, reloadKey, conversationQuery, openConversation]);
+
+  useEffect(() => {
+    if (session.status !== 'ready' || !selectedConversationId) return;
+    const controller = new AbortController();
+    void api<ConversationSummary>('/api/v1/conversations/' + selectedConversationId, session.meta.epoch, { signal: controller.signal }).then((value) => {
+      if (!controller.signal.aborted) setSelectedDetail((current) => current?.id === value.id && current.version > value.version ? current : value);
+    }).catch((cause) => {
+      if (controller.signal.aborted) return;
+      if (cause instanceof ApiError && cause.status === 404) openConversation(null);
+      else setError((cause as Error).message);
+    });
+    return () => controller.abort();
+  }, [session, selectedConversationId, reloadKey, openConversation]);
 
   const selectedConversation = useMemo(
-    () => conversations.find((conversation) => conversation.id === selectedConversationId) ?? null,
-    [conversations, selectedConversationId],
+    () => {
+      const listing = conversations.find((conversation) => conversation.id === selectedConversationId);
+      return selectedDetail?.id === selectedConversationId && (!listing || selectedDetail.version >= listing.version) ? selectedDetail : listing ?? null;
+    },
+    [conversations, selectedConversationId, selectedDetail],
   );
   const selectedModelId = selectedConversation?.modelId ?? '';
   const selectedModel = modelRoutes.find((route) => route.id === selectedModelId) ?? null;
 
   useEffect(() => {
     setTurns([]);
+    headTurns.current = [];
+    olderPageLoaded.current = false;
+    setOlderTurns([]);
+    setHistoryCursor(null);
+    setAnswerPages({});
     setObservedRunId(null);
     setRunSnapshot(null);
     setAnswerViews({});
@@ -254,19 +299,22 @@ function App() {
   useEffect(() => {
     if (session.status !== 'ready' || !selectedConversationId) return;
     const controller = new AbortController();
-    void api<ConversationTurn[]>(
+    void api<Page<ConversationTurn>>(
       `/api/v1/conversations/${selectedConversationId}/turns`,
       session.meta.epoch,
       { signal: controller.signal },
     )
-      .then((loadedTurns) => {
+      .then((page) => {
         if (controller.signal.aborted) return;
-        setTurns(loadedTurns);
-        const active = [...loadedTurns]
-          .reverse()
-          .flatMap((turn) => turn.runs)
-          .find((run) => !isTerminal(run.state));
-        if (active) setObservedRunId(active.runId);
+        if (olderPageLoaded.current) {
+          const start = page.items[0]?.turnNo;
+          const previous = headTurns.current.filter((turn) => start !== undefined && turn.turnNo < start);
+          if (previous.length) setOlderTurns((older) => [...older, ...previous]);
+        } else {
+          setHistoryCursor(page.nextCursor);
+        }
+        headTurns.current = page.items;
+        setTurns(page.items);
       })
       .catch((loadError) => {
         if (!controller.signal.aborted) {
@@ -275,6 +323,68 @@ function App() {
       });
     return () => controller.abort();
   }, [session, selectedConversationId, reloadKey]);
+
+  const activeRunId = selectedConversation?.activeRun?.runId;
+  useEffect(() => {
+    if (activeRunId) setObservedRunId(activeRunId);
+  }, [activeRunId]);
+
+  const visibleTurns = useMemo(() => {
+    const rows = new Map(olderTurns.map((turn) => [turn.id, turn]));
+    for (const turn of turns) rows.set(turn.id, turn);
+    return [...rows.values()].sort((left, right) => left.turnNo - right.turnNo);
+  }, [olderTurns, turns]);
+
+  async function loadOlderTurns() {
+    if (session.status !== 'ready' || !selectedConversationId || !historyCursor || pageLoading) return;
+    const id = selectedConversationId;
+    setPageLoading(true);
+    try {
+      const page = await api<Page<ConversationTurn>>('/api/v1/conversations/' + id + '/turns?cursor=' + encodeURIComponent(historyCursor), session.meta.epoch);
+      if (activeConversationId.current !== id) return;
+      const viewport = messageScroll.current;
+      const previousHeight = viewport?.scrollHeight ?? 0;
+      const previousTop = viewport?.scrollTop ?? 0;
+      followTail.current = false;
+      olderPageLoaded.current = true;
+      setOlderTurns((old) => [...old, ...page.items]);
+      setHistoryCursor(page.nextCursor);
+      window.requestAnimationFrame(() => {
+        if (viewport && activeConversationId.current === id) viewport.scrollTop = previousTop + viewport.scrollHeight - previousHeight;
+      });
+    } catch (cause) {
+      if (activeConversationId.current === id) setError((cause as Error).message);
+    } finally { setPageLoading(false); }
+  }
+
+  async function loadAnswers(turnId: string) {
+    if (session.status !== 'ready' || pageLoading) return;
+    const id = selectedConversationId;
+    setPageLoading(true);
+    const cursor = answerPages[turnId]?.nextCursor;
+    try {
+      const page = await api<Page<RunSnapshot>>('/api/v1/turns/' + turnId + '/runs' + (cursor ? '?cursor=' + encodeURIComponent(cursor) : ''), session.meta.epoch);
+      if (activeConversationId.current !== id) return;
+      setAnswerPages((current) => ({ ...current, [turnId]: {
+        items: cursor ? [...(current[turnId]?.items ?? []), ...page.items] : page.items, nextCursor: page.nextCursor,
+      } }));
+    } catch (cause) {
+      if (activeConversationId.current === id) setError((cause as Error).message);
+    } finally { setPageLoading(false); }
+  }
+
+  async function moreConversations() {
+    if (session.status !== 'ready' || !conversationCursor || pageLoading) return;
+    setPageLoading(true);
+    const query = conversationQuery;
+    try {
+      const page = await api<Page<ConversationSummary>>('/api/v1/conversations?' + conversationQuery + '&cursor=' + encodeURIComponent(conversationCursor), session.meta.epoch);
+      if (currentConversationQuery.current !== query) return;
+      setConversations((current) => [...current, ...page.items.filter((item) => !current.some((entry) => entry.id === item.id))]);
+      setConversationCursor(page.nextCursor);
+    } catch (cause) { setError((cause as Error).message); }
+    finally { setPageLoading(false); }
+  }
 
   useEffect(() => {
     if (session.status !== 'ready' || !observedRunId) return;
@@ -341,10 +451,13 @@ function App() {
     try {
       const conversation = await api<ConversationSummary>('/api/v1/conversations', session.meta.epoch, {
         method: 'POST',
-        body: JSON.stringify({}),
+        body: JSON.stringify({ folderId: scope === 'folder' ? folderId : null }),
       });
       setConversations((current) => [conversation, ...current]);
-      setSelectedConversationId(conversation.id);
+      if (scope === 'archive' || archivedFolder) navigateWorkspace('all');
+      setSelectedDetail(conversation);
+      openConversation(conversation.id);
+      setReloadKey((key) => key + 1);
     } catch (createError) {
       setError(createError instanceof Error ? createError.message : '无法创建会话。');
     }
@@ -356,7 +469,7 @@ function App() {
   }
 
   async function submitRun(input: PendingSend['input']) {
-    if (session.status !== 'ready' || !selectedConversation || !selectedModel || sending.current || busy || selectedConversation.activeRun
+    if (session.status !== 'ready' || !selectedConversation || selectedConversation.archived || !selectedModel || sending.current || busy || selectedConversation.activeRun
       || (runSnapshot && !isTerminal(runSnapshot.state))) return;
     const conversationId = selectedConversation.id;
     sending.current = true;
@@ -444,12 +557,13 @@ function App() {
     setBusy(true);
     setError(null);
     try {
-      const route = await api<Pick<ConversationSummary, 'id' | 'version' | 'modelId' | 'presetId'>>(
+      const route = await api<ConversationSummary>(
         `/api/v1/conversations/${selectedConversation.id}`, session.meta.epoch, {
           method: 'PATCH',
           body: JSON.stringify({ ...update, expectedVersion: selectedConversation.version }),
         });
       setConversations((current) => current.map((item) => item.id === route.id && item.version <= route.version ? { ...item, ...route } : item));
+      setSelectedDetail(route);
       setContextSettingsOpen(false);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '无法更新会话模型。');
@@ -560,20 +674,28 @@ function App() {
           <span aria-hidden="true">⚙</span> Provider 与模型
         </button>}
         <div className="conversation-list">
-          <p className="sidebar-label">最近对话</p>
+          <WorkspaceNavigation epoch={session.meta.epoch} scope={scope} folderId={folderId}
+            archived={archivedFolder} onArchived={(value) => { setArchivedFolder(value); setConversationCursor(null); setConversations([]); }}
+            onNavigate={navigateWorkspace} admin={session.meta.accessScope === 'local_admin'} reloadKey={reloadKey}
+            selected={selectedConversation} onConversationChanged={(value) => {
+              if (value) setSelectedDetail(value);
+              else openConversation(null);
+              setReloadKey((key) => key + 1);
+            }} />
           {conversations.map((conversation) => (
             <button
               className={`conversation-item ${conversation.id === selectedConversationId ? 'selected' : ''}`}
               key={conversation.id}
               disabled={busy}
-              onClick={() => setSelectedConversationId(conversation.id)}
+              onClick={() => openConversation(conversation.id)}
               title={conversation.title}
             >
-              <span className="conversation-icon" aria-hidden="true">◌</span>
+              <span className="conversation-icon" aria-hidden="true">{conversation.pinned ? '◆' : '◌'}</span>
               <span className="conversation-title">{conversation.title}</span>
               {conversation.activeRun && <span className="conversation-running" aria-label="正在生成" />}
             </button>
           ))}
+          {conversationCursor && <button type="button" className="workspace-action" disabled={pageLoading} onClick={() => void moreConversations()}>更多对话</button>}
         </div>
         <div className="workspace-status">
           <span className="status-dot" aria-hidden="true" />
@@ -589,27 +711,27 @@ function App() {
           </div>
           <label className="model-route-picker">
             <span className="model-dot" />
-            <select aria-label="选择模型" disabled={busy || !selectedConversation} value={selectedModelId} onChange={(event) => void setRoute({ modelId: event.target.value || null })}>
+            <select aria-label="选择模型" disabled={busy || !selectedConversation || selectedConversation.archived} value={selectedModelId} onChange={(event) => void setRoute({ modelId: event.target.value || null })}>
               <option value="">选择模型</option>
               {selectedModelId && !selectedModel && <option value={selectedModelId} disabled>模型当前不可用</option>}
               {modelRoutes.map((model) => <option value={model.id} key={model.id}>{model.displayName} · {model.providerName}</option>)}
             </select>
           </label>
-          {session.meta.accessScope === 'local_admin' && selectedConversation && <div className="preset-picker">
+          {session.meta.accessScope === 'local_admin' && selectedConversation && !selectedConversation.archived && <div className="preset-picker">
             <select aria-label="助手预设" disabled={busy} value={selectedConversation.presetId ?? ''} onChange={(event) => void setRoute({ presetId: event.target.value || null })}>
               <option value="">自定义对话</option>
               {presets.map((preset) => <option key={preset.id} value={preset.id}>{preset.name}</option>)}
             </select>
             {selectedConversation.presetId && <button type="button" className="text-button" disabled={busy} onClick={() => void setRoute({ presetId: selectedConversation.presetId })}>重新应用</button>}
           </div>}
-          {session.meta.accessScope === 'local_admin' && selectedConversation && <button className="text-button" aria-expanded={contextSettingsOpen} onClick={() => setContextSettingsOpen((open) => !open)}>对话上下文</button>}
+          {session.meta.accessScope === 'local_admin' && selectedConversation && !selectedConversation.archived && <button className="text-button" aria-expanded={contextSettingsOpen} onClick={() => setContextSettingsOpen((open) => !open)}>对话上下文</button>}
           {session.meta.accessScope === 'local_admin' && <button className="text-button" aria-expanded={chatSettingsOpen} onClick={() => setChatSettingsOpen((open) => !open)}>聊天设置</button>}
           {session.meta.accessScope === 'local_admin' && <button className="header-settings-button" aria-label="Provider 设置" onClick={() => setSettingsOpen(true)}>⚙</button>}
         </header>
 
         {error && <div className="inline-error" role="alert">{error}</div>}
         {chatSettingsOpen && <ChatSettings epoch={session.meta.epoch} models={modelRoutes} presets={presets} preferences={preferences} onChange={() => setReloadKey((key) => key + 1)} />}
-        {contextSettingsOpen && selectedConversation && session.meta.accessScope === 'local_admin' && <ContextSettings
+        {contextSettingsOpen && selectedConversation && !selectedConversation.archived && session.meta.accessScope === 'local_admin' && <ContextSettings
           key={selectedConversation.id}
           conversationId={selectedConversation.id}
           epoch={session.meta.epoch}
@@ -626,21 +748,25 @@ function App() {
           followTail.current = atEnd;
           setAtBottom(atEnd);
         }}>
-          {turns.length === 0 ? (
+          {visibleTurns.length === 0 ? (
             <div className="empty-state">
               <div className="empty-orbit" aria-hidden="true"><span>✳</span></div>
               <h2>从一个问题开始</h2>
             </div>
           ) : (
             <div className="message-list">
-              {turns.map((turn, index) => {
+              {historyCursor && <button className="secondary-button history-more" type="button" disabled={pageLoading} onClick={() => void loadOlderTurns()}>加载更早消息</button>}
+              {visibleTurns.map((turn, index) => {
                 const savedRun = turn.runs.find((run) => run.runId === turn.selectedRunId) ?? turn.runs.at(-1);
                 const observed = runSnapshot?.turnId === turn.id ? runSnapshot : null;
-                const versions = observed && !turn.runs.some((run) => run.runId === observed.runId)
-                  ? [...turn.runs, observed] : turn.runs;
+                const answers = answerPages[turn.id];
+                const byId = new Map((answers?.items ?? []).map((run) => [run.runId, run]));
+                for (const run of turn.runs) byId.set(run.runId, run);
+                if (observed) byId.set(observed.runId, observed);
+                const versions = [...byId.values()].sort((left, right) => left.attemptNo - right.attemptNo);
                 const visibleId = answerViews[turn.id] ?? (!observed || isTerminal(observed.state) ? savedRun?.runId : observed.runId);
                 const visibleRun = observed?.runId === visibleId ? observed : versions.find((run) => run.runId === visibleId) ?? savedRun;
-                const latest = index === turns.length - 1;
+                const latest = index === visibleTurns.length - 1 && !selectedConversation?.archived;
                 return (
                   <article className="turn-group" key={turn.id}>
                     <div className="user-message">
@@ -665,6 +791,10 @@ function App() {
                           {(visibleRun.state === 'failed' || visibleRun.state === 'stopped' || visibleRun.state === 'interrupted') &&
                             visibleRun.dispatchState === 'attempted' && <p className="run-note">上游处理和计费状态未知</p>}
                           <div className="answer-actions">
+                            {turn.runCount > versions.length && (!answers || answers.nextCursor) &&
+                              <button type="button" className="text-button" disabled={pageLoading} onClick={() => void loadAnswers(turn.id)}>
+                                {answers ? '加载更多版本' : '查看回答版本（' + turn.runCount + '）'}
+                              </button>}
                             {versions.length > 1 && <select aria-label={`第 ${turn.turnNo} 轮回答版本`} value={visibleRun.runId} onChange={(event) => {
                               const id = event.target.value;
                               setAnswerViews((views) => ({ ...views, [turn.id]: id }));
@@ -679,7 +809,7 @@ function App() {
                             {session.meta.accessScope === 'local_admin' && isTerminal(visibleRun.state) &&
                               <button className="text-button" aria-expanded={detailsRunId === visibleRun.runId} onClick={() => setDetailsRunId((id) => id === visibleRun.runId ? null : visibleRun.runId)}>上下文详情</button>}
                           </div>
-                          {detailsRunId === visibleRun.runId && <ContextDetails key={visibleRun.runId} runId={visibleRun.runId} epoch={session.meta.epoch} turns={turns} />}
+                          {detailsRunId === visibleRun.runId && <ContextDetails key={visibleRun.runId} runId={visibleRun.runId} epoch={session.meta.epoch} turns={visibleTurns} />}
                         </div>
                       </div>
                     )}
@@ -702,7 +832,7 @@ function App() {
               <span className="stop-square" /> 停止生成
             </button>
           )}
-          <form className="composer" onSubmit={(event) => void sendMessage(event)}>
+          {selectedConversation?.archived ? <p className="composer-caption">此对话已归档。恢复后可继续发送消息。</p> : <form className="composer" onSubmit={(event) => void sendMessage(event)}>
             <textarea
               ref={composer}
               key={selectedConversationId}
@@ -728,14 +858,14 @@ function App() {
                 {busy ? <span className="send-spinner" /> : <span aria-hidden="true">↑</span>}
               </button>
             </div>
-          </form>
-          {draft.conflict ? <div className="draft-notice" role="alert">
+          </form>}
+          {!selectedConversation?.archived && (draft.conflict ? <div className="draft-notice" role="alert">
             <span>草稿已在另一窗口更新。</span>
             <button type="button" className="text-button" disabled={draft.saving || busy} onClick={useRemote}>使用已保存草稿</button>
             <button type="button" className="text-button" disabled={draft.saving || busy} onClick={overwrite}>用当前输入覆盖</button>
           </div> : draft.error ? <div className="draft-notice" role="alert"><span>{draft.error}</span><button type="button" className="text-button" onClick={retry}>重试</button></div> :
-            <p className="composer-caption" role="status">{draft.saving ? '正在保存草稿…' : message && draft.saved?.body === message ? '草稿已保存' : ''}</p>}
-          <p className="composer-caption">{selectedModel ? `${selectedModel.connectionKind === 'remote' ? '本轮输入和选中的历史问答将发送至远程 Provider' : '本机 Provider'}${selectedModel.chatMode === 'manual_unverified' ? ' · 模型尚未验证' : ''}` : '选择可用模型后即可发送'}</p>
+            <p className="composer-caption" role="status">{draft.saving ? '正在保存草稿…' : message && draft.saved?.body === message ? '草稿已保存' : ''}</p>)}
+          {!selectedConversation?.archived && <p className="composer-caption">{selectedModel ? (selectedModel.connectionKind === 'remote' ? '本轮输入和选中的历史问答将发送至远程 Provider' : '本机 Provider') + (selectedModel.chatMode === 'manual_unverified' ? ' · 模型尚未验证' : '') : '选择可用模型后即可发送'}</p>}
         </div>
       </section>
     </main>
