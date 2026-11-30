@@ -1,4 +1,4 @@
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AcceptedRun,
   api,
@@ -12,6 +12,9 @@ import {
 } from './features/runs/api';
 import ProviderSettingsPage from './features/providers/ProviderSettings';
 import { ContextDetails, ContextSettings } from './features/runs/ContextDetails';
+import { AssistantPreset, ChatPreferences, ChatSettings } from './features/runs/ChatSettings';
+import { CopyText, MessageMarkdown } from './features/runs/MessageMarkdown';
+import { useChatDrafts } from './features/runs/useChatDrafts';
 
 type RuntimeMeta = {
   runtimeMode: 'desktop' | 'service';
@@ -39,6 +42,7 @@ type PendingSend = {
   modelId: string | null;
   expectedProviderRevision: number | null;
   expectedModelRouteRevision: number | null;
+  draftVersion?: number;
 };
 
 type ModelRoute = {
@@ -58,7 +62,6 @@ function App() {
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null);
   const [turns, setTurns] = useState<ConversationTurn[]>([]);
-  const [message, setMessage] = useState('');
   const [observedRunId, setObservedRunId] = useState<string | null>(null);
   const [runSnapshot, setRunSnapshot] = useState<RunSnapshot | null>(null);
   const [busy, setBusy] = useState(false);
@@ -66,13 +69,25 @@ function App() {
   const [reloadKey, setReloadKey] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [modelRoutes, setModelRoutes] = useState<ModelRoute[]>([]);
-  const [selectedModelId, setSelectedModelId] = useState<string>('');
+  const [chatSettingsOpen, setChatSettingsOpen] = useState(false);
+  const [preferences, setPreferences] = useState<ChatPreferences | null>(null);
+  const [presentation, setPresentation] = useState<Pick<ChatPreferences, 'theme' | 'sendShortcut'>>({ theme: 'system', sendShortcut: 'enter' });
+  const [presets, setPresets] = useState<AssistantPreset[]>([]);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [atBottom, setAtBottom] = useState(true);
   const [answerViews, setAnswerViews] = useState<Record<string, string>>({});
   const [detailsRunId, setDetailsRunId] = useState<string | null>(null);
   const [contextSettingsOpen, setContextSettingsOpen] = useState(false);
   const sentTerminalRefresh = useRef<string | null>(null);
-  const pendingSend = useRef<PendingSend | null>(null);
-  const messageEnd = useRef<HTMLDivElement>(null);
+  const pendingSends = useRef(new Map<string, PendingSend>());
+  const sending = useRef(false);
+  const composing = useRef(false);
+  const messageScroll = useRef<HTMLDivElement>(null);
+  const composer = useRef<HTMLTextAreaElement>(null);
+  const followTail = useRef(true);
+  const { draft, setText: setMessage, useRemote, overwrite, retry, prepare, accepted: acceptDraft, resume } =
+    useChatDrafts(session.status === 'ready' ? session.meta.epoch : '', selectedConversationId, reloadKey);
+  const message = draft.text;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -151,23 +166,45 @@ function App() {
 
   const refreshProviderRoutes = useCallback(async () => {
     if (session.status !== 'ready') return;
-    const { models, defaultModelId } = await api<{ defaultModelId: string | null; models: ModelRoute[] }>(
+    const { models, theme, sendShortcut } = await api<{ models: ModelRoute[] } & Pick<ChatPreferences, 'theme' | 'sendShortcut'>>(
       '/api/v1/chat-options', session.meta.epoch,
     );
     setModelRoutes(models);
-    setSelectedModelId((current) => {
-      if (current && models.some((route) => route.id === current)) return current;
-      const defaultRoute = models.find((route) => route.id === defaultModelId);
-      return defaultRoute?.id ?? '';
-    });
+    setPresentation({ theme, sendShortcut });
   }, [session]);
+
+  const refreshChatSettings = useCallback(async () => {
+    if (session.status !== 'ready' || session.meta.accessScope !== 'local_admin') return;
+    const [preferences, presets] = await Promise.all([
+      api<ChatPreferences>('/api/v1/settings', session.meta.epoch),
+      api<AssistantPreset[]>('/api/v1/presets', session.meta.epoch),
+    ]);
+    setPreferences(preferences);
+    setPresets(presets);
+  }, [session]);
+
+  useEffect(() => {
+    void refreshChatSettings().catch((cause: unknown) => setError(cause instanceof Error ? cause.message : '无法加载聊天设置。'));
+  }, [refreshChatSettings, reloadKey]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    const media = window.matchMedia('(prefers-color-scheme: dark)');
+    const syncTheme = () => {
+      root.dataset.theme = presentation.theme === 'dark' ||
+        (presentation.theme === 'system' && media.matches) ? 'dark' : 'light';
+    };
+    syncTheme();
+    media.addEventListener('change', syncTheme);
+    return () => { media.removeEventListener('change', syncTheme); delete root.dataset.theme; };
+  }, [presentation.theme]);
 
   useEffect(() => {
     if (session.status !== 'ready') return;
     void refreshProviderRoutes().catch((loadError) => {
       setError(loadError instanceof Error ? loadError.message : '无法加载模型路由。');
     });
-  }, [session.status, session.status === 'ready' ? session.meta.epoch : '', refreshProviderRoutes]);
+  }, [refreshProviderRoutes, reloadKey]);
 
   useEffect(() => {
     if (session.status !== 'ready') return;
@@ -198,6 +235,7 @@ function App() {
     () => conversations.find((conversation) => conversation.id === selectedConversationId) ?? null,
     [conversations, selectedConversationId],
   );
+  const selectedModelId = selectedConversation?.modelId ?? '';
   const selectedModel = modelRoutes.find((route) => route.id === selectedModelId) ?? null;
 
   useEffect(() => {
@@ -207,6 +245,10 @@ function App() {
     setAnswerViews({});
     setDetailsRunId(null);
     setContextSettingsOpen(false);
+    setChatSettingsOpen(false);
+    setSidebarOpen(false);
+    followTail.current = true;
+    setAtBottom(true);
   }, [selectedConversationId]);
 
   useEffect(() => {
@@ -281,9 +323,17 @@ function App() {
     setReloadKey((key) => key + 1);
   }, [runSnapshot]);
 
-  useEffect(() => {
-    messageEnd.current?.scrollIntoView({ block: 'end' });
-  }, [turns.length, runSnapshot?.revision]);
+  useLayoutEffect(() => {
+    const viewport = messageScroll.current;
+    if (viewport && followTail.current) viewport.scrollTop = viewport.scrollHeight;
+  }, [turns, runSnapshot?.revision, settingsOpen]);
+
+  useLayoutEffect(() => {
+    const input = composer.current;
+    if (!input) return;
+    input.style.height = 'auto';
+    input.style.height = `${Math.min(input.scrollHeight, 190)}px`;
+  }, [message, settingsOpen]);
 
   async function createConversation() {
     if (session.status !== 'ready') return;
@@ -302,35 +352,34 @@ function App() {
 
   async function sendMessage(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (message.trim()) await submitRun({ kind: 'send', text: message.trim() });
+    if (!composing.current && message.trim()) await submitRun({ kind: 'send', text: message });
   }
 
   async function submitRun(input: PendingSend['input']) {
-    if (session.status !== 'ready' || !selectedConversation || busy || selectedConversation.activeRun
+    if (session.status !== 'ready' || !selectedConversation || !selectedModel || sending.current || busy || selectedConversation.activeRun
       || (runSnapshot && !isTerminal(runSnapshot.state))) return;
+    const conversationId = selectedConversation.id;
+    sending.current = true;
     setBusy(true);
     setError(null);
     const modelId = selectedModel?.id ?? null;
     const expectedProviderRevision = selectedModel?.providerRevision ?? null;
     const expectedModelRouteRevision = selectedModel?.modelRouteRevision ?? null;
-    const pending =
-      pendingSend.current?.conversationId === selectedConversation.id &&
-      JSON.stringify(pendingSend.current.input) === JSON.stringify(input) &&
-      pendingSend.current.modelId === modelId &&
-      pendingSend.current.expectedProviderRevision === expectedProviderRevision &&
-      pendingSend.current.expectedModelRouteRevision === expectedModelRouteRevision
-        ? pendingSend.current
-        : {
-            conversationId: selectedConversation.id,
+    const previous = pendingSends.current.get(conversationId);
+    const sameInput = previous && JSON.stringify(previous.input) === JSON.stringify(input);
+    try {
+      const draftVersion = input.kind === 'send' ? await prepare(conversationId, input.text, sameInput ? previous.draftVersion : undefined) : undefined;
+      const pending: PendingSend = sameInput ? previous : {
+            conversationId,
             input,
             clientRequestId: crypto.randomUUID(),
             expectedConversationVersion: selectedConversation.version,
             modelId,
             expectedProviderRevision,
             expectedModelRouteRevision,
+            draftVersion,
           };
-    pendingSend.current = pending;
-    try {
+      pendingSends.current.set(conversationId, pending);
       let accepted: AcceptedRun;
       try {
         accepted = await api<AcceptedRun>(
@@ -345,6 +394,7 @@ function App() {
               expectedProviderRevision: pending.expectedProviderRevision,
               expectedModelRouteRevision: pending.expectedModelRouteRevision,
               modelId: pending.modelId,
+              draftVersion: pending.draftVersion,
             }),
           },
         );
@@ -355,7 +405,7 @@ function App() {
         ).catch(() => null);
         if (!prior) {
           if (acceptError instanceof ApiError && acceptError.status >= 400 && acceptError.status < 500) {
-            pendingSend.current = null;
+            pendingSends.current.delete(conversationId);
             if (['PROVIDER_CHANGED', 'MODEL_UNAVAILABLE'].includes(acceptError.code ?? '')) {
               void refreshProviderRoutes().catch(() => undefined);
             }
@@ -369,8 +419,12 @@ function App() {
           revision: prior.revision,
         };
       }
-      pendingSend.current = null;
-      if (input.kind === 'send') setMessage((current) => current.trim() === input.text ? '' : current);
+      pendingSends.current.delete(conversationId);
+      if (input.kind === 'send' && pending.draftVersion !== undefined) {
+        await acceptDraft(conversationId, input.text, pending.draftVersion);
+      }
+      followTail.current = true;
+      setAtBottom(true);
       setAnswerViews((views) => ({ ...views, [accepted.turnId]: accepted.runId }));
       setDetailsRunId(null);
       setObservedRunId(accepted.runId);
@@ -379,6 +433,28 @@ function App() {
       setError(sendError instanceof Error ? sendError.message : '无法创建生成任务。');
       setReloadKey((key) => key + 1);
     } finally {
+      if (input.kind === 'send') resume(conversationId);
+      sending.current = false;
+      setBusy(false);
+    }
+  }
+
+  async function setRoute(update: { modelId: string | null } | { presetId: string | null }) {
+    if (session.status !== 'ready' || !selectedConversation || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const route = await api<Pick<ConversationSummary, 'id' | 'version' | 'modelId' | 'presetId'>>(
+        `/api/v1/conversations/${selectedConversation.id}`, session.meta.epoch, {
+          method: 'PATCH',
+          body: JSON.stringify({ ...update, expectedVersion: selectedConversation.version }),
+        });
+      setConversations((current) => current.map((item) => item.id === route.id && item.version <= route.version ? { ...item, ...route } : item));
+      setContextSettingsOpen(false);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '无法更新会话模型。');
+    } finally {
+      setReloadKey((key) => key + 1);
       setBusy(false);
     }
   }
@@ -462,14 +538,14 @@ function App() {
             setError(loadError instanceof Error ? loadError.message : '无法加载模型路由。');
           });
         }}
-        onDefaultModelChanged={(modelId) => setSelectedModelId(modelId ?? '')}
+        onDefaultModelChanged={() => setReloadKey((key) => key + 1)}
       />
     );
   }
 
   return (
-    <main className="chat-shell">
-      <aside className="sidebar" aria-label="会话列表">
+    <main className={`chat-shell ${sidebarOpen ? 'sidebar-open' : ''}`}>
+      <aside className="sidebar" id="conversation-sidebar" aria-label="会话列表">
         <div className="sidebar-brand">
           <div className="brand-mark" aria-hidden="true">A</div>
           <div>
@@ -507,33 +583,32 @@ function App() {
 
       <section className="conversation-panel" aria-label="对话">
         <header className="conversation-header">
-          <div>
-            <span className="header-kicker">ANYCHAT WORKSPACE</span>
+          <button type="button" className="sidebar-toggle secondary-button" aria-expanded={sidebarOpen} aria-controls="conversation-sidebar" onClick={() => setSidebarOpen((open) => !open)}>会话</button>
+          <div className="conversation-title-block">
             <h1>{selectedConversation?.title ?? '新对话'}</h1>
           </div>
-          <select
-            className="conversation-switcher"
-            aria-label="切换对话"
-            value={selectedConversationId ?? ''}
-            disabled={busy}
-            onChange={(event) => setSelectedConversationId(event.target.value)}
-          >
-            {conversations.map((conversation) => (
-              <option key={conversation.id} value={conversation.id}>{conversation.title}</option>
-            ))}
-          </select>
           <label className="model-route-picker">
             <span className="model-dot" />
-            <select aria-label="选择模型" value={selectedModelId} onChange={(event) => setSelectedModelId(event.target.value)}>
-              {!selectedModel && <option value="">模拟助手</option>}
+            <select aria-label="选择模型" disabled={busy || !selectedConversation} value={selectedModelId} onChange={(event) => void setRoute({ modelId: event.target.value || null })}>
+              <option value="">选择模型</option>
+              {selectedModelId && !selectedModel && <option value={selectedModelId} disabled>模型当前不可用</option>}
               {modelRoutes.map((model) => <option value={model.id} key={model.id}>{model.displayName} · {model.providerName}</option>)}
             </select>
           </label>
+          {session.meta.accessScope === 'local_admin' && selectedConversation && <div className="preset-picker">
+            <select aria-label="助手预设" disabled={busy} value={selectedConversation.presetId ?? ''} onChange={(event) => void setRoute({ presetId: event.target.value || null })}>
+              <option value="">自定义对话</option>
+              {presets.map((preset) => <option key={preset.id} value={preset.id}>{preset.name}</option>)}
+            </select>
+            {selectedConversation.presetId && <button type="button" className="text-button" disabled={busy} onClick={() => void setRoute({ presetId: selectedConversation.presetId })}>重新应用</button>}
+          </div>}
           {session.meta.accessScope === 'local_admin' && selectedConversation && <button className="text-button" aria-expanded={contextSettingsOpen} onClick={() => setContextSettingsOpen((open) => !open)}>对话上下文</button>}
+          {session.meta.accessScope === 'local_admin' && <button className="text-button" aria-expanded={chatSettingsOpen} onClick={() => setChatSettingsOpen((open) => !open)}>聊天设置</button>}
           {session.meta.accessScope === 'local_admin' && <button className="header-settings-button" aria-label="Provider 设置" onClick={() => setSettingsOpen(true)}>⚙</button>}
         </header>
 
         {error && <div className="inline-error" role="alert">{error}</div>}
+        {chatSettingsOpen && <ChatSettings epoch={session.meta.epoch} models={modelRoutes} presets={presets} preferences={preferences} onChange={() => setReloadKey((key) => key + 1)} />}
         {contextSettingsOpen && selectedConversation && session.meta.accessScope === 'local_admin' && <ContextSettings
           key={selectedConversation.id}
           conversationId={selectedConversation.id}
@@ -545,7 +620,12 @@ function App() {
           }}
         />}
 
-        <div className="message-scroll" role="log" aria-live="polite" aria-relevant="additions text">
+        <div className="message-scroll" ref={messageScroll} aria-label="对话记录" tabIndex={0} onScroll={(event) => {
+          const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
+          const atEnd = scrollHeight - scrollTop - clientHeight < 64;
+          followTail.current = atEnd;
+          setAtBottom(atEnd);
+        }}>
           {turns.length === 0 ? (
             <div className="empty-state">
               <div className="empty-orbit" aria-hidden="true"><span>✳</span></div>
@@ -568,14 +648,15 @@ function App() {
                       <div className="message-content">
                         <span className="message-author">你</span>
                         <p>{turn.userText}</p>
+                        <div className="user-message-actions"><CopyText text={turn.userText} /></div>
                       </div>
                     </div>
                     {visibleRun && (
                       <div className="assistant-message">
                         <div className="message-avatar assistant-avatar">✳</div>
                         <div className="message-content">
-                          <span className="message-author">助手</span>
-                          {visibleRun.text ? <p className="assistant-text">{visibleRun.text}</p> : null}
+                          <span className="message-author">{visibleRun.modelName ?? '助手'}</span>
+                          {visibleRun.text && <MessageMarkdown text={visibleRun.text} streaming={!isTerminal(visibleRun.state)} />}
                           {!isTerminal(visibleRun.state) && <span className="typing-indicator"><i /><i /><i /></span>}
                           {visibleRun.state === 'stopped' && <span className="run-note">已停止</span>}
                           {visibleRun.state === 'interrupted' && <span className="run-note">应用关闭时任务已中断，已保存的正文已恢复</span>}
@@ -593,7 +674,8 @@ function App() {
                             </select>}
                             {latest && visibleRun.state === 'succeeded' && turn.selectedRunId !== visibleRun.runId &&
                               <button className="text-button" disabled={busy || isRunning} onClick={() => void selectAnswer(turn.id, visibleRun.runId)}>选为当前回答</button>}
-                            {latest && <button className="text-button" disabled={busy || isRunning} onClick={() => void submitRun({ kind: 'regenerate', turnId: turn.id })}>重新生成</button>}
+                            {visibleRun.text && isTerminal(visibleRun.state) && <CopyText text={visibleRun.text} />}
+                            {latest && <button className="text-button" disabled={busy || isRunning || !selectedModel} onClick={() => void submitRun({ kind: 'regenerate', turnId: turn.id })}>重新生成</button>}
                             {session.meta.accessScope === 'local_admin' && isTerminal(visibleRun.state) &&
                               <button className="text-button" aria-expanded={detailsRunId === visibleRun.runId} onClick={() => setDetailsRunId((id) => id === visibleRun.runId ? null : visibleRun.runId)}>上下文详情</button>}
                           </div>
@@ -606,10 +688,15 @@ function App() {
               })}
             </div>
           )}
-          <div ref={messageEnd} />
         </div>
 
         <div className="composer-area">
+          {!atBottom && <button type="button" className="stop-button" onClick={() => {
+            followTail.current = true;
+            setAtBottom(true);
+            if (messageScroll.current) messageScroll.current.scrollTop = messageScroll.current.scrollHeight;
+          }}>回到最新消息 ↓</button>}
+          <p className="visually-hidden" role="status">{isRunning ? '正在生成回答' : runSnapshot && isTerminal(runSnapshot.state) ? '生成任务已结束' : ''}</p>
           {isRunning && (
             <button className="stop-button" disabled={!runSnapshot || isTerminal(runSnapshot.state)} onClick={() => void stopRun()}>
               <span className="stop-square" /> 停止生成
@@ -617,26 +704,38 @@ function App() {
           )}
           <form className="composer" onSubmit={(event) => void sendMessage(event)}>
             <textarea
+              ref={composer}
+              key={selectedConversationId}
               aria-label="发送消息"
-              placeholder={`向${selectedModel?.displayName || '模拟助手'}发送消息…`}
+              placeholder={selectedModel ? `向${selectedModel.displayName}发送消息…` : '选择模型后发送，输入将保存为草稿'}
               value={message}
+              disabled={!draft.saved || sending.current}
               onChange={(event) => setMessage(event.target.value)}
+              onCompositionStart={() => { composing.current = true; }}
+              onCompositionEnd={() => { composing.current = false; }}
               onKeyDown={(event) => {
-                if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-                  event.preventDefault();
-                  event.currentTarget.form?.requestSubmit();
-                }
+                if (event.key !== 'Enter' || event.shiftKey || event.altKey || event.metaKey
+                  || composing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+                if (event.ctrlKey !== (presentation.sendShortcut === 'ctrl_enter')) return;
+                event.preventDefault();
+                if (!event.repeat) event.currentTarget.form?.requestSubmit();
               }}
               rows={2}
             />
             <div className="composer-footer">
-              <span>Shift + Enter 换行</span>
-              <button className="send-button" type="submit" disabled={!selectedConversation || !message.trim() || busy || isRunning} aria-label="发送">
+              <span>{presentation.sendShortcut === 'ctrl_enter' ? 'Ctrl + Enter 发送' : 'Shift + Enter 换行'}</span>
+              <button className="send-button" type="submit" disabled={!selectedModel || !draft.saved || !!draft.conflict || !message.trim() || busy || isRunning} aria-label="发送">
                 {busy ? <span className="send-spinner" /> : <span aria-hidden="true">↑</span>}
               </button>
             </div>
           </form>
-          <p className="composer-caption">{selectedModel ? `${selectedModel.connectionKind === 'remote' ? '内容将发送至远程 Provider' : '本机 Provider'}${selectedModel.chatMode === 'manual_unverified' ? ' · 模型尚未验证' : ''}` : '本地模拟 Provider'}</p>
+          {draft.conflict ? <div className="draft-notice" role="alert">
+            <span>草稿已在另一窗口更新。</span>
+            <button type="button" className="text-button" disabled={draft.saving || busy} onClick={useRemote}>使用已保存草稿</button>
+            <button type="button" className="text-button" disabled={draft.saving || busy} onClick={overwrite}>用当前输入覆盖</button>
+          </div> : draft.error ? <div className="draft-notice" role="alert"><span>{draft.error}</span><button type="button" className="text-button" onClick={retry}>重试</button></div> :
+            <p className="composer-caption" role="status">{draft.saving ? '正在保存草稿…' : message && draft.saved?.body === message ? '草稿已保存' : ''}</p>}
+          <p className="composer-caption">{selectedModel ? `${selectedModel.connectionKind === 'remote' ? '本轮输入和选中的历史问答将发送至远程 Provider' : '本机 Provider'}${selectedModel.chatMode === 'manual_unverified' ? ' · 模型尚未验证' : ''}` : '选择可用模型后即可发送'}</p>
         </div>
       </section>
     </main>

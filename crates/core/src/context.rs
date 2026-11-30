@@ -8,11 +8,23 @@ pub const DEFAULT_OUTPUT_TOKENS: u32 = 1024;
 const REQUEST_OVERHEAD: u32 = 32;
 const MESSAGE_OVERHEAD: u32 = 8;
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GenerationParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+}
+
+impl GenerationParams {
+    pub fn is_valid(self) -> bool {
+        self.max_output_tokens
+            .is_none_or(|limit| (1..=65536).contains(&limit))
+            && self
+                .temperature
+                .is_none_or(|value| (0.0..=2.0).contains(&value))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
@@ -62,7 +74,7 @@ pub struct ContextBudget {
     pub input_limit_source: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextPlan {
     pub schema_version: u32,
@@ -154,6 +166,7 @@ pub fn plan_context(
             selected_turns,
             params: GenerationParams {
                 max_output_tokens: Some(output_tokens),
+                temperature: params.temperature,
             },
             budget: ContextBudget {
                 input_limit_tokens: limit,

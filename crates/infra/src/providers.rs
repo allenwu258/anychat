@@ -741,6 +741,7 @@ impl ProviderService for Infrastructure {
                     current_user: "请回复：连接成功".into(),
                     history: Vec::new(),
                     max_output_tokens: PROBE_OUTPUT_TOKENS,
+                    temperature: None,
                 },
                 &cancellation,
             )

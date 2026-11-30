@@ -5,9 +5,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+mod chat;
 mod context;
 mod providers;
 
+pub use chat::*;
 pub use context::*;
 
 pub use providers::{
@@ -73,6 +75,10 @@ pub struct ConversationSummary {
     pub created_at: i64,
     pub updated_at: i64,
     pub active_run: Option<ActiveRun>,
+    #[serde(default)]
+    pub model_id: Option<Uuid>,
+    #[serde(default)]
+    pub preset_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
@@ -125,6 +131,8 @@ pub struct RunSnapshot {
     pub error_code: Option<String>,
     pub finish_reason: Option<String>,
     pub usage: Option<RunUsage>,
+    #[serde(default)]
+    pub model_name: Option<String>,
     pub created_at: i64,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
@@ -208,10 +216,31 @@ pub enum RunError {
     ContextTooLarge,
     #[error("the requested output budget exceeds the model limit")]
     OutputBudgetInvalid,
+    #[error("draft version changed")]
+    DraftConflict(Draft),
 }
 
 #[async_trait]
 pub trait RunService: Send + Sync {
+    async fn get_draft(&self, id: Uuid) -> Result<Draft, RunError>;
+    async fn save_draft(&self, id: Uuid, update: DraftUpdate) -> Result<Draft, RunError>;
+    async fn list_presets(&self) -> Result<Vec<AssistantPreset>, RunError>;
+    async fn save_preset(
+        &self,
+        id: Option<Uuid>,
+        update: PresetUpdate,
+    ) -> Result<AssistantPreset, RunError>;
+    async fn delete_preset(&self, id: Uuid, version: i64) -> Result<(), RunError>;
+    async fn set_conversation_route(
+        &self,
+        id: Uuid,
+        update: ConversationRouteUpdate,
+    ) -> Result<ConversationRoute, RunError>;
+    async fn chat_preferences(&self) -> Result<ChatPreferences, RunError>;
+    async fn update_chat_preferences(
+        &self,
+        update: ChatPreferencesUpdate,
+    ) -> Result<ChatPreferences, RunError>;
     async fn data_version(&self) -> Result<u64, RunError>;
     async fn list_conversations(&self) -> Result<Vec<ConversationSummary>, RunError>;
     async fn list_turns(&self, conversation_id: Uuid) -> Result<Vec<ConversationTurn>, RunError>;

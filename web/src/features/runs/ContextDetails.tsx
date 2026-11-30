@@ -5,7 +5,7 @@ type ConversationContext = {
   version: number;
   systemPrompt: string;
   historyTurnLimit: number;
-  params: { maxOutputTokens?: number };
+  params: { maxOutputTokens?: number; temperature?: number };
 };
 
 export function ContextSettings({ conversationId, epoch, onSaved }: { conversationId: string; epoch: string; onSaved: (version: number) => void }) {
@@ -49,7 +49,8 @@ export function ContextSettings({ conversationId, epoch, onSaved }: { conversati
       {error && <p role="alert">{error}</p>}
       <label>系统指令<textarea rows={3} value={settings.systemPrompt} onChange={(event) => setSettings({ ...settings, systemPrompt: event.target.value })} /></label>
       <label>历史问答轮数上限<input type="number" min={0} max={256} required value={Number.isNaN(settings.historyTurnLimit) ? '' : settings.historyTurnLimit} onChange={(event) => setSettings({ ...settings, historyTurnLimit: event.target.valueAsNumber })} /></label>
-      <label>输出 token 上限<input type="number" min={1} max={65536} placeholder="自动" value={settings.params.maxOutputTokens ?? ''} onChange={(event) => setSettings({ ...settings, params: { maxOutputTokens: event.target.value ? event.target.valueAsNumber : undefined } })} /></label>
+      <label>输出 token 上限<input type="number" min={1} max={65536} placeholder="自动" value={settings.params.maxOutputTokens ?? ''} onChange={(event) => setSettings({ ...settings, params: { ...settings.params, maxOutputTokens: event.target.value ? event.target.valueAsNumber : undefined } })} /></label>
+      <label>温度（Ollama / Gemini）<input type="number" min={0} max={2} step={0.01} placeholder="自动" value={settings.params.temperature ?? ''} onChange={(event) => setSettings({ ...settings, params: { ...settings.params, temperature: event.target.value ? event.target.valueAsNumber : undefined } })} /></label>
       <button type="submit" className="text-button" disabled={saving}>{saving ? '保存中…' : '保存设置'}</button>
     </form>
   );

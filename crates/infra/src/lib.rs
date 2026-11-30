@@ -16,6 +16,7 @@ use tokio::sync::{broadcast, Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+mod chat;
 mod provider_transport;
 mod providers;
 mod runs;
@@ -382,7 +383,7 @@ async fn initialize_workspace(pool: &Pool<Sqlite>) -> Result<WorkspaceInfo, Infr
             .bind(now)
             .execute(&mut *transaction)
             .await?;
-        let preset_id = Uuid::new_v5(&id, b"anychat:builtin-assistant:general:v1");
+        let preset_id = chat::builtin_preset_id(id);
         sqlx::query(
             "INSERT INTO assistant_presets (id, workspace_id, name, system_prompt, params_json, version, created_at, updated_at) VALUES (?, ?, ?, '', '{}', 1, ?, ?)",
         )

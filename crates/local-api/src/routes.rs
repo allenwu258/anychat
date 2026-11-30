@@ -6,6 +6,10 @@ use anychat_core::{
     RunContext, RunError, RunEvent, RunEventKind, RunRequest, RunService, RunSnapshot,
     SelectedAnswer,
 };
+use anychat_core::{
+    AssistantPreset, ChatPreferences, ChatPreferencesUpdate, ConversationRoute,
+    ConversationRouteUpdate, Draft, DraftUpdate, PresetUpdate,
+};
 use async_stream::stream;
 use axum::{
     extract::{Extension, Path, Query, Request, State},
@@ -179,6 +183,15 @@ impl ApiError {
 
     fn from_run(error: RunError) -> Self {
         match error {
+            RunError::DraftConflict(draft) => {
+                let mut error = Self::new(
+                    StatusCode::CONFLICT,
+                    "DRAFT_CONFLICT",
+                    "草稿已在另一窗口更新。",
+                );
+                error.body.details = json!({ "draft": draft });
+                error
+            }
             RunError::InvalidRequest => Self::new(
                 StatusCode::BAD_REQUEST,
                 "INVALID_REQUEST",
@@ -370,6 +383,26 @@ pub fn routes(context: ApiContext) -> Router {
             get(list_conversations).post(create_conversation),
         )
         .route(
+            "/api/v1/conversations/{conversation_id}",
+            axum::routing::patch(set_conversation_route),
+        )
+        .route(
+            "/api/v1/conversations/{conversation_id}/draft",
+            get(get_draft).put(save_draft),
+        )
+        .route(
+            "/api/v1/presets",
+            get(list_assistant_presets).post(create_assistant_preset),
+        )
+        .route(
+            "/api/v1/presets/{preset_id}",
+            axum::routing::patch(update_assistant_preset).delete(delete_assistant_preset),
+        )
+        .route(
+            "/api/v1/settings",
+            get(get_chat_preferences).patch(update_chat_preferences),
+        )
+        .route(
             "/api/v1/conversations/{conversation_id}/turns",
             get(list_turns),
         )
@@ -464,14 +497,16 @@ struct ChatModelOption {
 struct ChatOptions {
     default_model_id: Option<Uuid>,
     models: Vec<ChatModelOption>,
+    theme: String,
+    send_shortcut: String,
 }
 
 async fn chat_options(State(context): State<ApiContext>) -> Result<Json<ChatOptions>, ApiError> {
     let service = providers_service(&context)?;
-    let settings = service
-        .provider_settings()
+    let settings = run_service(&context)?
+        .chat_preferences()
         .await
-        .map_err(ApiError::from_provider)?;
+        .map_err(ApiError::from_run)?;
     let providers = service
         .list_providers()
         .await
@@ -510,6 +545,8 @@ async fn chat_options(State(context): State<ApiContext>) -> Result<Json<ChatOpti
     Ok(Json(ChatOptions {
         default_model_id: settings.default_model_id,
         models,
+        theme: settings.theme,
+        send_shortcut: settings.send_shortcut,
     }))
 }
 
@@ -868,6 +905,115 @@ async fn list_turns(
 ) -> Result<Json<Vec<anychat_core::ConversationTurn>>, ApiError> {
     run_service(&context)?
         .list_turns(conversation_id)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_run)
+}
+
+async fn get_draft(
+    State(context): State<ApiContext>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Draft>, ApiError> {
+    run_service(&context)?
+        .get_draft(id)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_run)
+}
+
+async fn save_draft(
+    State(context): State<ApiContext>,
+    Path(id): Path<Uuid>,
+    Json(update): Json<DraftUpdate>,
+) -> Result<Json<Draft>, ApiError> {
+    run_service(&context)?
+        .save_draft(id, update)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_run)
+}
+
+async fn list_assistant_presets(
+    State(context): State<ApiContext>,
+) -> Result<Json<Vec<AssistantPreset>>, ApiError> {
+    run_service(&context)?
+        .list_presets()
+        .await
+        .map(Json)
+        .map_err(ApiError::from_run)
+}
+
+async fn create_assistant_preset(
+    State(context): State<ApiContext>,
+    Json(update): Json<PresetUpdate>,
+) -> Result<(StatusCode, Json<AssistantPreset>), ApiError> {
+    let preset = run_service(&context)?
+        .save_preset(None, update)
+        .await
+        .map_err(ApiError::from_run)?;
+    Ok((StatusCode::CREATED, Json(preset)))
+}
+
+async fn update_assistant_preset(
+    State(context): State<ApiContext>,
+    Path(id): Path<Uuid>,
+    Json(update): Json<PresetUpdate>,
+) -> Result<Json<AssistantPreset>, ApiError> {
+    run_service(&context)?
+        .save_preset(Some(id), update)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_run)
+}
+
+async fn delete_assistant_preset(
+    State(context): State<ApiContext>,
+    Path(id): Path<Uuid>,
+    Json(request): Json<ExpectedVersionRequest>,
+) -> Result<StatusCode, ApiError> {
+    run_service(&context)?
+        .delete_preset(id, request.expected_version)
+        .await
+        .map_err(ApiError::from_run)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn set_conversation_route(
+    State(context): State<ApiContext>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<Uuid>,
+    Json(update): Json<ConversationRouteUpdate>,
+) -> Result<Json<ConversationRoute>, ApiError> {
+    if claims.scope == AccessScope::LanChat && update.preset_id.is_some() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "SCOPE_FORBIDDEN",
+            "Preset selection requires local administration.",
+        ));
+    }
+    run_service(&context)?
+        .set_conversation_route(id, update)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_run)
+}
+
+async fn get_chat_preferences(
+    State(context): State<ApiContext>,
+) -> Result<Json<ChatPreferences>, ApiError> {
+    run_service(&context)?
+        .chat_preferences()
+        .await
+        .map(Json)
+        .map_err(ApiError::from_run)
+}
+
+async fn update_chat_preferences(
+    State(context): State<ApiContext>,
+    Json(update): Json<ChatPreferencesUpdate>,
+) -> Result<Json<ChatPreferences>, ApiError> {
+    run_service(&context)?
+        .update_chat_preferences(update)
         .await
         .map(Json)
         .map_err(ApiError::from_run)
@@ -1367,7 +1513,9 @@ fn lan_route_allowed(method: &Method, path: &str) -> bool {
     let segments: Vec<_> = path.trim_start_matches('/').split('/').collect();
     match segments.as_slice() {
         ["api", "v1", "folders", id] => *method == Method::GET && !id.is_empty(),
-        ["api", "v1", "conversations", id] => *method == Method::GET && !id.is_empty(),
+        ["api", "v1", "conversations", id] => {
+            matches!(*method, Method::GET | Method::PATCH) && !id.is_empty()
+        }
         ["api", "v1", "conversations", id, "turns"] => *method == Method::GET && !id.is_empty(),
         ["api", "v1", "conversations", id, "draft"] => {
             !id.is_empty() && matches!(*method, Method::GET | Method::PUT)

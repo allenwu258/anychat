@@ -11,6 +11,8 @@ export type ConversationSummary = {
   createdAt: number;
   updatedAt: number;
   activeRun: ActiveRun | null;
+  modelId: string | null;
+  presetId: string | null;
 };
 
 export type RunSnapshot = {
@@ -25,6 +27,7 @@ export type RunSnapshot = {
   errorCode: string | null;
   finishReason: string | null;
   usage: { inputTokens?: number; outputTokens?: number; totalTokens?: number; cachedInputTokens?: number; reasoningTokens?: number } | null;
+  modelName: string | null;
   createdAt: number;
   startedAt: number | null;
   finishedAt: number | null;
@@ -64,7 +67,7 @@ export type RunContext = {
 };
 
 export class ApiError extends Error {
-  constructor(message: string, readonly status: number, readonly code?: string) {
+  constructor(message: string, readonly status: number, readonly code?: string, readonly details?: unknown) {
     super(message);
   }
 }
@@ -72,6 +75,7 @@ export class ApiError extends Error {
 export type ApiErrorBody = {
   code: string;
   message: string;
+  details?: unknown;
 };
 
 const sessionTokenKey = 'anychat.sessionToken';
@@ -88,7 +92,7 @@ export async function api<T>(path: string, epoch: string, init: RequestInit = {}
   const response = await fetch(path, { ...init, headers });
   if (!response.ok) {
     const error = (await response.json().catch(() => null)) as ApiErrorBody | null;
-    throw new ApiError(error?.message ?? '请求未能完成，请重试。', response.status, error?.code);
+    throw new ApiError(error?.message ?? '请求未能完成，请重试。', response.status, error?.code, error?.details);
   }
   if (response.status === 204) return undefined as T;
   return (await response.json()) as T;

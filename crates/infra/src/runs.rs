@@ -27,6 +27,45 @@ use crate::{
 
 #[async_trait]
 impl RunService for Infrastructure {
+    async fn get_draft(&self, id: Uuid) -> Result<anychat_core::Draft, RunError> {
+        self.read_chat_draft(id).await
+    }
+    async fn save_draft(
+        &self,
+        id: Uuid,
+        update: anychat_core::DraftUpdate,
+    ) -> Result<anychat_core::Draft, RunError> {
+        self.write_chat_draft(id, update).await
+    }
+    async fn list_presets(&self) -> Result<Vec<anychat_core::AssistantPreset>, RunError> {
+        self.assistant_presets().await
+    }
+    async fn save_preset(
+        &self,
+        id: Option<Uuid>,
+        update: anychat_core::PresetUpdate,
+    ) -> Result<anychat_core::AssistantPreset, RunError> {
+        self.write_assistant_preset(id, update).await
+    }
+    async fn delete_preset(&self, id: Uuid, version: i64) -> Result<(), RunError> {
+        self.remove_assistant_preset(id, version).await
+    }
+    async fn set_conversation_route(
+        &self,
+        id: Uuid,
+        update: anychat_core::ConversationRouteUpdate,
+    ) -> Result<anychat_core::ConversationRoute, RunError> {
+        self.write_conversation_route(id, update).await
+    }
+    async fn chat_preferences(&self) -> Result<anychat_core::ChatPreferences, RunError> {
+        self.read_chat_preferences().await
+    }
+    async fn update_chat_preferences(
+        &self,
+        update: anychat_core::ChatPreferencesUpdate,
+    ) -> Result<anychat_core::ChatPreferences, RunError> {
+        self.write_chat_preferences(update).await
+    }
     async fn data_version(&self) -> Result<u64, RunError> {
         let version =
             sqlx::query_scalar::<_, i64>("SELECT data_version FROM workspaces WHERE singleton = 1")
@@ -38,7 +77,7 @@ impl RunService for Infrastructure {
 
     async fn list_conversations(&self) -> Result<Vec<ConversationSummary>, RunError> {
         let rows = sqlx::query(
-            "SELECT c.id, c.title, c.version, c.created_at, c.updated_at, r.id, r.state, r.revision FROM conversations c LEFT JOIN runs r ON r.id = (SELECT active.id FROM runs active WHERE active.conversation_id = c.id AND active.state IN ('queued', 'running') LIMIT 1) WHERE c.workspace_id = ? AND c.archived_at IS NULL ORDER BY c.last_activity_at DESC, c.id DESC",
+            "SELECT c.id, c.title, c.version, c.created_at, c.updated_at, r.id, r.state, r.revision, c.model_id, c.preset_id FROM conversations c LEFT JOIN runs r ON r.id = (SELECT active.id FROM runs active WHERE active.conversation_id = c.id AND active.state IN ('queued', 'running') LIMIT 1) WHERE c.workspace_id = ? AND c.archived_at IS NULL ORDER BY c.last_activity_at DESC, c.id DESC",
         )
         .bind(self.workspace_info().id.to_string())
         .fetch_all(&self.pool)
@@ -66,6 +105,8 @@ impl RunService for Infrastructure {
                     created_at: row.try_get(3).map_err(run_storage_error)?,
                     updated_at: row.try_get(4).map_err(run_storage_error)?,
                     active_run,
+                    model_id: read_optional_id(&row, "model_id")?,
+                    preset_id: read_optional_id(&row, "preset_id")?,
                 })
             })
             .collect()
@@ -83,7 +124,7 @@ impl RunService for Infrastructure {
         if owns_conversation == 0 {
             return Err(RunError::NotFound);
         }
-        let rows = sqlx::query("SELECT t.id, t.turn_no, t.user_text, t.selected_run_id, r.id, r.turn_id, r.conversation_id, r.attempt_no, r.state, r.dispatch_state, r.revision, r.body, r.error_code, r.created_at, r.started_at, r.finished_at, r.finish_reason, r.usage_json FROM turns t LEFT JOIN runs r ON r.turn_id = t.id WHERE t.conversation_id = ? ORDER BY t.turn_no, r.attempt_no")
+        let rows = sqlx::query("SELECT t.id, t.turn_no, t.user_text, t.selected_run_id, r.id, r.turn_id, r.conversation_id, r.attempt_no, r.state, r.dispatch_state, r.revision, r.body, r.error_code, r.created_at, r.started_at, r.finished_at, r.finish_reason, r.usage_json, json_extract(r.prepared_call_json, '$.modelName') AS model_name FROM turns t LEFT JOIN runs r ON r.turn_id = t.id WHERE t.conversation_id = ? ORDER BY t.turn_no, r.attempt_no")
             .bind(conversation_id.to_string())
             .fetch_all(&self.pool)
             .await
@@ -136,6 +177,7 @@ impl RunService for Infrastructure {
                     error_code: row.try_get(12).map_err(run_storage_error)?,
                     finish_reason: row.try_get(16).map_err(run_storage_error)?,
                     usage: read_run_usage(&row).map_err(run_storage_error)?,
+                    model_name: row.try_get("model_name").map_err(run_storage_error)?,
                     created_at: row.try_get(13).map_err(run_storage_error)?,
                     started_at: row.try_get(14).map_err(run_storage_error)?,
                     finished_at: row.try_get(15).map_err(run_storage_error)?,
@@ -290,10 +332,7 @@ impl RunService for Infrastructure {
                 .system_prompt
                 .as_ref()
                 .is_some_and(|prompt| prompt.len() > MAX_RUN_TEXT_BYTES || prompt.contains('\0'))
-            || update
-                .params
-                .and_then(|params| params.max_output_tokens)
-                .is_some_and(|tokens| !(1..=65536).contains(&tokens))
+            || update.params.is_some_and(|params| !params.is_valid())
         {
             return Err(RunError::InvalidRequest);
         }
@@ -333,9 +372,17 @@ impl RunService for Infrastructure {
         let id = Uuid::new_v4();
         let now = unix_time_millis().map_err(|error| RunError::Storage(error.to_string()))?;
         let mut transaction = self.begin_write().await.map_err(run_storage_error)?;
-        sqlx::query("INSERT INTO conversations (id, workspace_id, title, created_at, updated_at, last_activity_at) VALUES (?, ?, '新对话', ?, ?, ?)")
+        let model_id = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT default_model_id FROM settings WHERE workspace_id = ?",
+        )
+        .bind(self.workspace_info().id.to_string())
+        .fetch_one(transaction.connection())
+        .await
+        .map_err(run_storage_error)?;
+        sqlx::query("INSERT INTO conversations (id, workspace_id, title, model_id, created_at, updated_at, last_activity_at) VALUES (?, ?, '新对话', ?, ?, ?, ?)")
             .bind(id.to_string())
             .bind(self.workspace_info().id.to_string())
+            .bind(&model_id)
             .bind(now)
             .bind(now)
             .bind(now)
@@ -360,6 +407,12 @@ impl RunService for Infrastructure {
             created_at: now,
             updated_at: now,
             active_run: None,
+            model_id: model_id
+                .as_deref()
+                .map(Uuid::parse_str)
+                .transpose()
+                .map_err(run_storage_error)?,
+            preset_id: None,
         })
     }
 
@@ -420,10 +473,17 @@ impl RunService for Infrastructure {
             }
             (turn_id, turn_no, input, last_attempt + 1)
         };
+        if conversation.model_id.is_some()
+            && request
+                .model_id
+                .is_some_and(|id| Some(id) != conversation.model_id)
+        {
+            return Err(RunError::ProviderChanged);
+        }
         let prepared_call = prepare_run_call(
             &mut read,
             workspace,
-            request.model_id,
+            request.model_id.or(conversation.model_id),
             request.expected_provider_revision,
             request.expected_model_route_revision,
         )
@@ -442,13 +502,16 @@ impl RunService for Infrastructure {
             .map(|call| call.token_limits)
             .unwrap_or_default();
         let system_prompt = &conversation.context.system_prompt;
-        let (plan, items) = plan_context(
-            system_prompt,
-            &input,
-            &history,
-            limits,
-            conversation.context.params,
-        )?;
+        let mut params = conversation.context.params;
+        if !prepared_call.as_ref().is_some_and(|call| {
+            matches!(
+                call.protocol.as_str(),
+                "ollama_chat" | "gemini_generate_content"
+            )
+        }) {
+            params.temperature = None;
+        }
+        let (plan, items) = plan_context(system_prompt, &input, &history, limits, params)?;
         let plan_json = serde_json::to_string(&plan).map_err(run_storage_error)?;
 
         let mut transaction = self.begin_write().await.map_err(run_storage_error)?;
@@ -564,13 +627,14 @@ impl RunService for Infrastructure {
                 .map_err(run_storage_error)?;
         }
         if let Some(draft_version) = request.draft_version {
-            sqlx::query("UPDATE drafts SET body = '', version = version + 1, updated_at = ? WHERE conversation_id = ? AND version = ?")
-                .bind(now)
-                .bind(conversation_id.to_string())
-                .bind(draft_version)
-                .execute(transaction.connection())
-                .await
-                .map_err(run_storage_error)?;
+            crate::chat::clear_sent_draft(
+                transaction.connection(),
+                conversation_id,
+                draft_version,
+                &input,
+                now,
+            )
+            .await?;
         }
         sqlx::query("UPDATE workspaces SET data_version = data_version + 1 WHERE singleton = 1")
             .execute(transaction.connection())
@@ -970,6 +1034,7 @@ impl Infrastructure {
                 system_prompt: row.try_get("system_prompt").map_err(run_storage_error)?,
                 current_user: row.try_get("user_text").map_err(run_storage_error)?,
                 history,
+                temperature: plan.as_ref().and_then(|plan| plan.params.temperature),
                 max_output_tokens: plan.map_or(anychat_core::DEFAULT_OUTPUT_TOKENS, |plan| {
                     plan.budget.reserved_output_tokens
                 }),
@@ -1153,7 +1218,7 @@ async fn load_run_snapshot(
     connection: &mut SqliteConnection,
     run_id: Uuid,
 ) -> Result<Option<RunSnapshot>, sqlx::Error> {
-    let row = sqlx::query("SELECT id, turn_id, conversation_id, attempt_no, state, dispatch_state, revision, body, error_code, created_at, started_at, finished_at, finish_reason, usage_json FROM runs WHERE id = ?")
+    let row = sqlx::query("SELECT id, turn_id, conversation_id, attempt_no, state, dispatch_state, revision, body, error_code, created_at, started_at, finished_at, finish_reason, usage_json, json_extract(prepared_call_json, '$.modelName') AS model_name FROM runs WHERE id = ?")
         .bind(run_id.to_string())
         .fetch_optional(&mut *connection)
         .await?;
@@ -1180,6 +1245,7 @@ async fn load_run_snapshot(
         error_code: row.try_get(8)?,
         finish_reason: row.try_get(12)?,
         usage: read_run_usage(&row)?,
+        model_name: row.try_get("model_name")?,
         created_at: row.try_get(9)?,
         started_at: row.try_get(10)?,
         finished_at: row.try_get(11)?,
@@ -1198,6 +1264,7 @@ struct StoredConversationContext {
     context: ConversationContext,
     next_turn_no: i64,
     title_source: String,
+    model_id: Option<Uuid>,
 }
 
 async fn conversation_context(
@@ -1205,12 +1272,13 @@ async fn conversation_context(
     workspace: Uuid,
     id: Uuid,
 ) -> Result<StoredConversationContext, RunError> {
-    let row = sqlx::query("SELECT version, next_turn_no, title_source, system_prompt, params_json, history_turn_limit FROM conversations WHERE id = ? AND workspace_id = ? AND archived_at IS NULL")
+    let row = sqlx::query("SELECT version, next_turn_no, title_source, system_prompt, params_json, history_turn_limit, model_id FROM conversations WHERE id = ? AND workspace_id = ? AND archived_at IS NULL")
         .bind(id.to_string()).bind(workspace.to_string()).fetch_optional(connection)
         .await.map_err(run_storage_error)?.ok_or(RunError::NotFound)?;
     Ok(StoredConversationContext {
         next_turn_no: row.try_get("next_turn_no").map_err(run_storage_error)?,
         title_source: row.try_get("title_source").map_err(run_storage_error)?,
+        model_id: read_optional_id(&row, "model_id")?,
         context: ConversationContext {
             id,
             version: row.try_get("version").map_err(run_storage_error)?,
@@ -1280,7 +1348,7 @@ async fn prior_run(
     }
 }
 
-async fn bump_data_version(connection: &mut SqliteConnection) -> Result<(), RunError> {
+pub(crate) async fn bump_data_version(connection: &mut SqliteConnection) -> Result<(), RunError> {
     sqlx::query("UPDATE workspaces SET data_version = data_version + 1 WHERE singleton = 1")
         .execute(connection)
         .await
@@ -1325,8 +1393,19 @@ fn request_digest(request: &RunRequest) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn run_storage_error(error: impl std::fmt::Display) -> RunError {
+pub(crate) fn run_storage_error(error: impl std::fmt::Display) -> RunError {
     RunError::Storage(error.to_string())
+}
+
+pub(crate) fn read_optional_id(
+    row: &sqlx::sqlite::SqliteRow,
+    column: &str,
+) -> Result<Option<Uuid>, RunError> {
+    row.try_get::<Option<&str>, _>(column)
+        .map_err(run_storage_error)?
+        .map(Uuid::parse_str)
+        .transpose()
+        .map_err(run_storage_error)
 }
 
 fn map_provider_run_error(error: anychat_core::ProviderError) -> RunError {

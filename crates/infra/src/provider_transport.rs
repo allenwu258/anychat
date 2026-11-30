@@ -40,6 +40,7 @@ pub(crate) struct ChatInput {
     pub current_user: String,
     pub history: Vec<(String, String)>,
     pub max_output_tokens: u32,
+    pub temperature: Option<f64>,
 }
 
 impl ChatInput {
@@ -754,15 +755,21 @@ fn chat_request(
             url.query_pairs_mut().append_pair("alt", "sse");
             let contents: Vec<_> = input.messages().map(|(role, text)| json!({"role":if role == "assistant" {"model"} else {role},"parts":[{"text":text}]})).collect();
             let mut body = json!({"contents":contents,"generationConfig":{"maxOutputTokens":max_output_tokens}});
+            if let Some(temperature) = input.temperature {
+                body["generationConfig"]["temperature"] = json!(temperature);
+            }
             if !system.is_empty() {
                 body["systemInstruction"] = json!({"parts":[{"text":system}]});
             }
             return Ok((Method::POST, url, body));
         }
-        "ollama_chat" => (
-            "chat",
-            json!({"model":call.upstream_model_id,"messages":messages_with_system(),"stream":true,"options":{"num_predict":max_output_tokens}}),
-        ),
+        "ollama_chat" => {
+            let mut body = json!({"model":call.upstream_model_id,"messages":messages_with_system(),"stream":true,"options":{"num_predict":max_output_tokens}});
+            if let Some(temperature) = input.temperature {
+                body["options"]["temperature"] = json!(temperature);
+            }
+            ("chat", body)
+        }
         _ => return Err(TransportError::InvalidTarget),
     };
     Ok((Method::POST, append_path(base, body.0)?, body.1))
@@ -1097,6 +1104,7 @@ mod tests {
             current_user: "user".into(),
             history: vec![("first".into(), "answer".into())],
             max_output_tokens: 64,
+            temperature: None,
         };
         let (method, url, body) = chat_request(&call, &input).unwrap();
         assert_eq!(method, Method::POST);
