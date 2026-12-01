@@ -207,7 +207,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let service = Infrastructure::open(temp.path()).await.unwrap();
         let id = service
-            .create_conversation_in(ConversationCreate::default())
+            .create_conversation_in(service.workspace_info().id, ConversationCreate::default())
             .await
             .unwrap()
             .id;

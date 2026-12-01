@@ -4,7 +4,7 @@ import { openChat } from './browserFixture.mjs';
 const prompt = '检查富内容';
 export async function verifyRichContent(fixture, { tlsAddress, desktop }) {
   const { browser, origin, request, stage } = fixture;
-  const conversation = await request('/conversations', 'POST', {});
+  const conversation = await fixture.createConversation();
   const { page, context, assets, problems } = await openChat(fixture, conversation);
   const responses = new Map();
   context.on('response', (response) => {

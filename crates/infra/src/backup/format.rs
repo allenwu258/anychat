@@ -23,6 +23,7 @@ enum Kind {
     Number,
     Flag,
     Object,
+    StringArray,
 }
 
 #[derive(Clone, Copy)]
@@ -44,6 +45,7 @@ macro_rules! columns {
     (@sql $field:ident) => { stringify!($field) };
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Table {
     pub key: &'static str,
     pub name: &'static str,
@@ -51,13 +53,13 @@ pub(super) struct Table {
     columns: &'static [Column],
 }
 
-pub(super) static TABLES: &[Table] = &[
+pub(super) const TABLES: &[Table] = &[
     Table {
         key: "settings",
         name: "settings",
         scoped: true,
         columns: columns![
-            defaultModelId: Id => default_model_id [nullable true], theme: Text,
+            theme: Text,
             sendShortcut: Text => send_shortcut, version: Number, updatedAt: Number => updated_at,
         ],
     },
@@ -96,11 +98,13 @@ pub(super) static TABLES: &[Table] = &[
         ],
     },
     Table {
-        key: "folders",
-        name: "folders",
+        key: "assistants",
+        name: "assistants",
         scoped: true,
         columns: columns![
-            id: Id, parentId: Id => parent_id [nullable true], name: Text, nameKey: Text => name_key,
+            id: Id, name: Text, nameKey: Text => name_key, systemPrompt: Text => system_prompt,
+            params: Object => params_json, modelId: Id => model_id [nullable true], modelRevision: Number => model_revision,
+            isDefault: Flag => is_default, legacyPath: StringArray => legacy_path_json [nullable true],
             version: Number, createdAt: Number => created_at, updatedAt: Number => updated_at,
         ],
     },
@@ -109,8 +113,8 @@ pub(super) static TABLES: &[Table] = &[
         name: "conversations",
         scoped: true,
         columns: columns![
-            id: Id, folderId: Id => folder_id [nullable true], title: Text, titleSource: Text => title_source, pinned: Flag,
-            archivedAt: Number => archived_at [nullable true], modelId: Id => model_id [nullable true],
+            id: Id, assistantId: Id => assistant_id, title: Text, titleSource: Text => title_source, pinned: Flag,
+            archivedAt: Number => archived_at [nullable true],
             presetId: Id => preset_id [nullable true], systemPrompt: Text => system_prompt, params: Object => params_json,
             historyTurnLimit: Number => history_turn_limit, nextTurnNo: Number => next_turn_no, version: Number,
             createdAt: Number => created_at, updatedAt: Number => updated_at, lastActivityAt: Number => last_activity_at,
@@ -160,6 +164,58 @@ pub(super) static TABLES: &[Table] = &[
     },
 ];
 
+const LEGACY_SETTINGS: Table = Table {
+    key: "settings",
+    name: "settings",
+    scoped: true,
+    columns: columns![
+        defaultModelId: Id => default_model_id [nullable true], theme: Text,
+        sendShortcut: Text => send_shortcut, version: Number, updatedAt: Number => updated_at,
+    ],
+};
+const LEGACY_FOLDERS: Table = Table {
+    key: "folders",
+    name: "folders",
+    scoped: true,
+    columns: columns![
+        id: Id, parentId: Id => parent_id [nullable true], name: Text, nameKey: Text => name_key,
+        version: Number, createdAt: Number => created_at, updatedAt: Number => updated_at,
+    ],
+};
+const LEGACY_CONVERSATIONS: Table = Table {
+    key: "conversations",
+    name: "conversations",
+    scoped: true,
+    columns: columns![
+        id: Id, folderId: Id => folder_id [nullable true], title: Text, titleSource: Text => title_source, pinned: Flag,
+        archivedAt: Number => archived_at [nullable true], modelId: Id => model_id [nullable true],
+        presetId: Id => preset_id [nullable true], systemPrompt: Text => system_prompt, params: Object => params_json,
+        historyTurnLimit: Number => history_turn_limit, nextTurnNo: Number => next_turn_no, version: Number,
+        createdAt: Number => created_at, updatedAt: Number => updated_at, lastActivityAt: Number => last_activity_at,
+    ],
+};
+
+const LEGACY_TABLES: &[Table] = &[
+    LEGACY_SETTINGS,
+    TABLES[1],
+    TABLES[2],
+    TABLES[3],
+    LEGACY_FOLDERS,
+    LEGACY_CONVERSATIONS,
+    TABLES[6],
+    TABLES[7],
+    TABLES[8],
+    TABLES[9],
+];
+
+pub(super) fn tables(version: u32) -> &'static [Table] {
+    if version < 3 {
+        LEGACY_TABLES
+    } else {
+        TABLES
+    }
+}
+
 // Only historical display metadata survives. The execution snapshot also contains credential bindings.
 const CALL_FIELDS: &[&str] = &[
     "providerName",
@@ -185,7 +241,7 @@ impl Table {
                 "finished_at" => "COALESCE(finished_at, updated_at)".into(),
                 _ => match column.kind {
                     Kind::Flag => format!("json(CASE {sql} WHEN 1 THEN 'true' ELSE 'false' END)"),
-                    Kind::Object => format!("json({sql})"),
+                    Kind::Object | Kind::StringArray => format!("json({sql})"),
                     _ => sql.to_owned(),
                 },
             };
@@ -256,6 +312,9 @@ impl Table {
                         Kind::Number => value.is_i64(),
                         Kind::Flag => value.is_boolean(),
                         Kind::Object => value.is_object(),
+                        Kind::StringArray => value
+                            .as_array()
+                            .is_some_and(|items| items.iter().all(Value::is_string)),
                     }
             });
             if !valid {
@@ -292,10 +351,14 @@ impl Table {
                     row["baseUrl"] == value.base_url && row["name"] == value.name
                 })
             }
-            "folders" => {
+            "folders" | "assistants" => {
                 let name = row["name"].as_str().unwrap_or_default();
                 crate::workspace::clean_label(name, 160).is_ok_and(|clean| clean == name)
                     && row["nameKey"] == crate::workspace::name_key(name)
+                    && (self.name != "assistants"
+                        || row["systemPrompt"]
+                            .as_str()
+                            .is_some_and(crate::chat::valid_text))
             }
             "assistant_presets" | "conversations" => {
                 serde_json::from_value::<GenerationParams>(row["params"].clone())
@@ -347,37 +410,44 @@ fn validate_run(row: &Map<String, Value>) -> bool {
 
 pub(super) struct Record(pub usize, pub String);
 
-pub(super) fn read(
-    mut file: std::fs::File,
-    sender: mpsc::Sender<Record>,
-) -> Result<u32, BackupError> {
+pub(super) fn version(file: &mut std::fs::File) -> Result<u32, BackupError> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Header {
         format_version: u32,
     }
 
-    let parse_error = |error: serde_json::Error| {
-        if error.is_io() {
-            storage(error)
-        } else {
-            BackupError::Invalid(error.to_string())
-        }
-    };
-    // Parse the version independently of the top-level field order without buffering the workspace.
-    let header: Header = serde_json::from_reader(BufReader::new(&mut file)).map_err(parse_error)?;
-    if !matches!(header.format_version, 1 | BACKUP_FORMAT_VERSION) {
+    // Read only the header fields and skip the workspace without buffering it.
+    let header: Header =
+        serde_json::from_reader(BufReader::new(&mut *file)).map_err(parse_error)?;
+    if !(1..=BACKUP_FORMAT_VERSION).contains(&header.format_version) {
         return Err(BackupError::UnsupportedFormat);
     }
     file.rewind().map_err(storage)?;
+    Ok(header.format_version)
+}
+
+fn parse_error(error: serde_json::Error) -> BackupError {
+    if error.is_io() {
+        storage(error)
+    } else {
+        BackupError::Invalid(error.to_string())
+    }
+}
+
+pub(super) fn read(
+    file: std::fs::File,
+    sender: mpsc::Sender<Record>,
+    version: u32,
+) -> Result<(), BackupError> {
     let mut parser = serde_json::Deserializer::from_reader(BufReader::new(file));
-    let result = (&mut parser)
+    (&mut parser)
         .deserialize_map(BackupVisitor {
             sender: &sender,
-            version: header.format_version,
+            version,
         })
-        .and_then(|()| parser.end());
-    result.map(|()| header.format_version).map_err(parse_error)
+        .and_then(|()| parser.end())
+        .map_err(parse_error)
 }
 
 struct BackupVisitor<'a> {
@@ -434,9 +504,10 @@ impl<'de> Visitor<'de> for WorkspaceVisitor<'_> {
         f.write_str("workspace records")
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        let mut seen = vec![false; TABLES.len()];
+        let tables = tables(self.1);
+        let mut seen = vec![false; tables.len()];
         while let Some(key) = map.next_key::<String>()? {
-            let index = TABLES
+            let index = tables
                 .iter()
                 .position(|table| table.key == key)
                 .ok_or_else(|| de::Error::custom("unknown workspace field"))?;
@@ -469,7 +540,7 @@ struct Rows<'a> {
 }
 impl Rows<'_> {
     fn send<E: de::Error>(&self, mut value: Map<String, Value>) -> Result<(), E> {
-        let table = &TABLES[self.index];
+        let table = &tables(self.version)[self.index];
         if self.version == 1
             && table.name == "runs"
             && value.insert("reasoning".into(), Value::Null).is_some()

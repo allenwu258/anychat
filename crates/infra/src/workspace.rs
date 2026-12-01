@@ -1,16 +1,13 @@
-use std::collections::HashSet;
-
 use anychat_core::{
-    ActiveRun, ConversationCreate, ConversationListQuery, ConversationSummary, Folder,
-    FolderDeletePreview, FolderDeleteRequest, FolderDetails, FolderListQuery, FolderUpdate,
-    FolderWrite, Page, PageQuery, RunSnapshot, TurnListQuery, TurnPage, WorkspaceError,
-    WorkspaceService,
+    ActiveRun, Assistant, AssistantCreate, AssistantModelUpdate, AssistantSummary, AssistantUpdate,
+    ConversationCreate, ConversationListQuery, ConversationSummary, Page, PageQuery, RunSnapshot,
+    TurnListQuery, TurnPage, WorkspaceError, WorkspaceService,
 };
 use async_trait::async_trait;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use hmac::{Hmac, Mac};
 use serde::{de::DeserializeOwned, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use sqlx::{sqlite::SqliteRow, Row, SqliteConnection};
 use unicode_casefold::UnicodeCaseFold;
 use unicode_normalization::UnicodeNormalization;
@@ -18,185 +15,103 @@ use uuid::Uuid;
 
 use crate::{runs::bump_data_version, unix_time_millis, Infrastructure};
 
-const FOLDERS: &str =
-    "SELECT id, parent_id, name, name_key, version, created_at, updated_at FROM folders";
-const CONVERSATIONS: &str = "SELECT c.id, c.title, c.version, c.created_at, c.updated_at, c.last_activity_at, c.folder_id, c.model_id, c.preset_id, c.pinned, c.archived_at, r.id AS active_id, r.state AS active_state, r.revision AS active_revision FROM conversations c LEFT JOIN runs r ON r.conversation_id = c.id AND r.state IN ('queued','running')";
-const DELETE_PREVIEW_MS: i64 = 5 * 60 * 1000;
+use crate::assistants::{assistant_summary, load_assistant, COLUMNS};
+
+const CONVERSATIONS: &str = "SELECT c.id, c.title, c.version, c.created_at, c.updated_at, c.last_activity_at, c.assistant_id, c.preset_id, c.pinned, c.archived_at,
+    a.name AS assistant_name, a.model_id AS assistant_model_id, a.model_revision AS assistant_model_revision, a.version AS assistant_version, a.is_default AS assistant_default, a.legacy_path_json AS assistant_path,
+    r.id AS active_id, r.state AS active_state, r.revision AS active_revision
+    FROM conversations c JOIN assistants a ON a.workspace_id = c.workspace_id AND a.id = c.assistant_id
+    LEFT JOIN runs r ON r.conversation_id = c.id AND r.state IN ('queued','running')";
 
 #[async_trait]
 impl WorkspaceService for Infrastructure {
-    async fn list_folders(&self, query: FolderListQuery) -> Result<Page<Folder>, WorkspaceError> {
-        let workspace = self.workspace_info().id;
+    async fn list_assistants(
+        &self,
+        query: PageQuery,
+    ) -> Result<Page<AssistantSummary>, WorkspaceError> {
         let limit = page_limit(query.limit)?;
-        let scope = format!("folders:{:?}", query.parent_id);
-        let (name, id): (Option<String>, Option<String>) = self
-            .read_cursor(&scope, query.cursor.as_deref())?
-            .unwrap_or_default();
-        let mut read = self.pool.begin().await.map_err(storage)?;
-        require_folder(&mut read, workspace, query.parent_id).await?;
-        let rows = sqlx::query(&format!("{FOLDERS} WHERE workspace_id = ? AND parent_id IS ? AND (? IS NULL OR (name_key, id) > (?, ?)) ORDER BY name_key, id LIMIT ?"))
-            .bind(workspace.to_string()).bind(id_text(query.parent_id)).bind(&name).bind(&name).bind(id)
-            .bind(limit as i64 + 1).fetch_all(&mut *read).await.map_err(storage)?;
-        make_page(rows, limit, folder_row, |row| {
+        let cursor: Option<(bool, String, String)> =
+            self.read_cursor("assistants", query.cursor.as_deref())?;
+        let (is_default, key, id) = cursor.unwrap_or((true, String::new(), String::new()));
+        let rows = sqlx::query(&format!(
+            "SELECT {COLUMNS}, name_key FROM assistants WHERE workspace_id = ?
+             AND (-is_default, name_key, id) > (?, ?, ?)
+             ORDER BY is_default DESC, name_key, id LIMIT ?"
+        ))
+        .bind(self.workspace_info().id.to_string())
+        .bind(-i64::from(is_default))
+        .bind(key)
+        .bind(id)
+        .bind(limit as i64 + 1)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage)?;
+        make_page(rows, limit, assistant_summary, |row| {
             self.token(
-                &scope,
+                "assistants",
                 &(
-                    row.try_get::<String, _>("name_key").map_err(storage)?,
-                    id_at(row, "id")?.to_string(),
+                    row.try_get::<bool, _>("is_default").map_err(storage)?,
+                    row.try_get::<&str, _>("name_key").map_err(storage)?,
+                    row.try_get::<&str, _>("id").map_err(storage)?,
                 ),
             )
         })
     }
 
-    async fn get_folder(&self, id: Uuid) -> Result<FolderDetails, WorkspaceError> {
-        let workspace = self.workspace_info().id;
-        let mut read = self.pool.begin().await.map_err(storage)?;
-        let folder = load_folder(&mut read, workspace, id).await?;
-        let mut breadcrumbs = Vec::new();
-        let mut seen = HashSet::from([id]);
-        let mut next = folder.parent_id;
-        while let Some(parent) = next {
-            if !seen.insert(parent) {
-                return Err(WorkspaceError::FolderCycle);
-            }
-            let item = load_folder(&mut read, workspace, parent).await?;
-            next = item.parent_id;
-            breadcrumbs.push(item);
-        }
-        breadcrumbs.reverse();
-        breadcrumbs.push(folder.clone());
-        Ok(FolderDetails {
-            folder,
-            breadcrumbs,
-        })
-    }
-
-    async fn create_folder(&self, input: FolderWrite) -> Result<Folder, WorkspaceError> {
-        let name = clean_label(&input.name, 160)?;
-        let workspace = self.workspace_info().id;
-        let mut write = self.begin_write().await.map_err(storage)?;
-        require_folder(write.connection(), workspace, input.parent_id).await?;
-        let id = Uuid::new_v4();
-        let now = now()?;
-        sqlx::query("INSERT INTO folders (id, workspace_id, parent_id, name, name_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
-            .bind(id.to_string()).bind(workspace.to_string()).bind(id_text(input.parent_id))
-            .bind(&name).bind(name_key(&name)).bind(now).bind(now)
-            .execute(write.connection()).await.map_err(folder_write_error)?;
-        bump_data_version(write.connection())
-            .await
-            .map_err(storage)?;
-        write.commit().await.map_err(storage)?;
-        Ok(Folder {
+    async fn get_assistant(&self, id: Uuid) -> Result<Assistant, WorkspaceError> {
+        load_assistant(
+            &mut *self.pool.acquire().await.map_err(storage)?,
+            self.workspace_info().id,
             id,
-            parent_id: input.parent_id,
-            name,
-            version: 1,
-            created_at: now,
-            updated_at: now,
-        })
+        )
+        .await
     }
 
-    async fn update_folder(&self, id: Uuid, input: FolderUpdate) -> Result<Folder, WorkspaceError> {
-        let workspace = self.workspace_info().id;
-        let mut write = self.begin_write().await.map_err(storage)?;
-        let mut folder = load_folder(write.connection(), workspace, id).await?;
-        if folder.version != input.expected_version {
-            return Err(WorkspaceError::VersionConflict);
-        }
-        let name = input
-            .name
-            .as_deref()
-            .map(|name| clean_label(name, 160))
-            .transpose()?
-            .unwrap_or(folder.name.clone());
-        let parent = input.parent_id.unwrap_or(folder.parent_id);
-        if parent != folder.parent_id {
-            require_folder(write.connection(), workspace, parent).await?;
-            let cycle: bool = sqlx::query_scalar("WITH RECURSIVE ancestors(id) AS (SELECT ? WHERE ? IS NOT NULL UNION SELECT f.parent_id FROM folders f JOIN ancestors a ON f.id = a.id WHERE f.workspace_id = ? AND f.parent_id IS NOT NULL) SELECT EXISTS(SELECT 1 FROM ancestors WHERE id = ?)")
-                .bind(id_text(parent)).bind(id_text(parent)).bind(workspace.to_string()).bind(id.to_string())
-                .fetch_one(write.connection()).await.map_err(storage)?;
-            if cycle {
-                return Err(WorkspaceError::FolderCycle);
-            }
-        }
-        if name != folder.name || parent != folder.parent_id {
-            folder.updated_at = now()?;
-            sqlx::query("UPDATE folders SET parent_id = ?, name = ?, name_key = ?, version = version + 1, updated_at = ? WHERE id = ?")
-                .bind(id_text(parent)).bind(&name).bind(name_key(&name)).bind(folder.updated_at).bind(id.to_string())
-                .execute(write.connection()).await.map_err(folder_write_error)?;
-            bump_data_version(write.connection())
-                .await
-                .map_err(storage)?;
-            folder.version += 1;
-            folder.name = name;
-            folder.parent_id = parent;
-        }
-        write.commit().await.map_err(storage)?;
-        Ok(folder)
+    async fn create_assistant(&self, input: AssistantCreate) -> Result<Assistant, WorkspaceError> {
+        self.insert_assistant(input).await
     }
 
-    async fn folder_delete_preview(&self, id: Uuid) -> Result<FolderDeletePreview, WorkspaceError> {
-        let mut read = self.pool.begin().await.map_err(storage)?;
-        let folder = load_folder(&mut read, self.workspace_info().id, id).await?;
-        let (folders, conversations) = folder_contents(&mut read, id).await?;
-        let confirmation_token = self.token(
-            "delete-folder",
-            &(
-                id,
-                folder.version,
-                folder.parent_id,
-                contents_hash(&folders, &conversations),
-                now()? + DELETE_PREVIEW_MS,
-            ),
-        )?;
-        Ok(FolderDeletePreview {
-            folder_id: id,
-            version: folder.version,
-            parent_id: folder.parent_id,
-            child_folder_count: folders.len(),
-            conversation_count: conversations.len(),
-            confirmation_token,
-        })
-    }
-
-    async fn delete_folder(
+    async fn update_assistant(
         &self,
         id: Uuid,
-        input: FolderDeleteRequest,
+        input: AssistantUpdate,
+    ) -> Result<Assistant, WorkspaceError> {
+        self.edit_assistant(id, input).await
+    }
+
+    async fn set_assistant_model(
+        &self,
+        id: Uuid,
+        input: AssistantModelUpdate,
+    ) -> Result<AssistantSummary, WorkspaceError> {
+        self.change_assistant_model(id, input).await
+    }
+
+    async fn delete_assistant(
+        &self,
+        id: Uuid,
+        expected_version: i64,
     ) -> Result<(), WorkspaceError> {
-        let (target, version, parent, digest, expires): (Uuid, i64, Option<Uuid>, String, i64) =
-            self.read_cursor("delete-folder", Some(&input.confirmation_token))
-                .map_err(|_| WorkspaceError::ConfirmationInvalid)?
-                .ok_or(WorkspaceError::ConfirmationInvalid)?;
-        if target != id || input.expected_version != version || expires <= now()? {
-            return Err(WorkspaceError::ConfirmationInvalid);
-        }
-        let workspace = self.workspace_info().id;
         let mut write = self.begin_write().await.map_err(storage)?;
-        let folder = load_folder(write.connection(), workspace, id).await?;
-        let (folders, conversations) = folder_contents(write.connection(), id).await?;
-        if folder.version != version
-            || folder.parent_id != parent
-            || contents_hash(&folders, &conversations) != digest
-        {
-            return Err(WorkspaceError::ConfirmationInvalid);
+        let current = load_assistant(write.connection(), self.workspace_info().id, id).await?;
+        if current.summary.version != expected_version {
+            return Err(WorkspaceError::VersionConflict);
         }
-        let parent = id_text(parent);
-        let id = id.to_string();
-        let updated_at = now()?;
-        // The directory remains present until its references have been moved. Park its unique name key within this transaction.
-        sqlx::query("UPDATE folders SET name_key = ? WHERE id = ?")
-            .bind(format!("\u{1}{id}"))
-            .bind(&id)
-            .execute(write.connection())
-            .await
-            .map_err(storage)?;
-        sqlx::query("UPDATE folders SET parent_id = ?, version = version + 1, updated_at = ? WHERE parent_id = ?")
-            .bind(&parent).bind(updated_at).bind(&id).execute(write.connection()).await.map_err(folder_write_error)?;
-        sqlx::query("UPDATE conversations SET folder_id = ?, version = version + 1, updated_at = ? WHERE folder_id = ?")
-            .bind(&parent).bind(updated_at).bind(&id).execute(write.connection()).await.map_err(storage)?;
-        sqlx::query("DELETE FROM folders WHERE id = ?")
-            .bind(id)
+        if current.summary.is_default {
+            return Err(WorkspaceError::DefaultAssistant);
+        }
+        let in_use = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM conversations WHERE assistant_id = ?)",
+        )
+        .bind(id.to_string())
+        .fetch_one(write.connection())
+        .await
+        .map_err(storage)?;
+        if in_use {
+            return Err(WorkspaceError::AssistantInUse);
+        }
+        sqlx::query("DELETE FROM assistants WHERE id = ?")
+            .bind(id.to_string())
             .execute(write.connection())
             .await
             .map_err(storage)?;
@@ -210,27 +125,28 @@ impl WorkspaceService for Infrastructure {
         &self,
         query: ConversationListQuery,
     ) -> Result<Page, WorkspaceError> {
-        let is_all = match (query.scope.as_deref(), query.folder_id) {
-            (None | Some("all"), None) => true,
-            (Some("root"), None) | (Some("folder") | None, Some(_)) => false,
-            _ => return Err(WorkspaceError::InvalidInput),
-        };
         let limit = page_limit(query.limit)?;
         let archived = query.archived.unwrap_or(false);
-        let scope = format!("conversations:{is_all}:{:?}:{archived}", query.folder_id);
+        let scope = format!("conversations:{:?}:{archived}", query.assistant_id);
         let (pinned, activity, id): (Option<bool>, Option<i64>, Option<Uuid>) = self
             .read_cursor(&scope, query.cursor.as_deref())?
             .unwrap_or_default();
         let workspace = self.workspace_info().id;
         let mut read = self.pool.begin().await.map_err(storage)?;
-        require_folder(&mut read, workspace, query.folder_id).await?;
-        let folder_clause = if is_all { "" } else { "AND c.folder_id IS ?" };
-        let statement = format!("{CONVERSATIONS} WHERE c.workspace_id = ? AND (c.archived_at IS NOT NULL) = ? {folder_clause} AND (? IS NULL OR (c.pinned, c.last_activity_at, c.id) < (?, ?, ?)) ORDER BY c.pinned DESC, c.last_activity_at DESC, c.id DESC LIMIT ?");
+        if let Some(id) = query.assistant_id {
+            load_assistant(&mut read, workspace, id).await?;
+        }
+        let owner_clause = if query.assistant_id.is_some() {
+            "AND c.assistant_id = ?"
+        } else {
+            ""
+        };
+        let statement = format!("{CONVERSATIONS} WHERE c.workspace_id = ? AND (c.archived_at IS NOT NULL) = ? {owner_clause} AND (? IS NULL OR (c.pinned, c.last_activity_at, c.id) < (?, ?, ?)) ORDER BY c.pinned DESC, c.last_activity_at DESC, c.id DESC LIMIT ?");
         let mut select = sqlx::query(&statement)
             .bind(workspace.to_string())
             .bind(archived);
-        if !is_all {
-            select = select.bind(id_text(query.folder_id));
+        if let Some(id) = query.assistant_id {
+            select = select.bind(id.to_string());
         }
         let rows = select
             .bind(id_text(id))
@@ -260,30 +176,25 @@ impl WorkspaceService for Infrastructure {
 
     async fn create_conversation_in(
         &self,
+        assistant_id: Uuid,
         input: ConversationCreate,
     ) -> Result<ConversationSummary, WorkspaceError> {
         let workspace = self.workspace_info().id;
         let id = Uuid::new_v4();
         let mut write = self.begin_write().await.map_err(storage)?;
-        require_folder(write.connection(), workspace, input.folder_id).await?;
-        let model = match input.model_id {
-            Some(value) => {
-                crate::chat::validate_model(write.connection(), workspace, value)
-                    .await
-                    .map_err(|error| match error {
-                        anychat_core::RunError::ModelUnavailable => WorkspaceError::NotFound,
-                        other => storage(other),
-                    })?;
-                id_text(value)
+        if let Some(request_id) = input.client_request_id {
+            let prior = sqlx::query_as::<_, (String, String, Option<String>)>(
+                "SELECT conversation_id, assistant_id, title FROM conversation_creations WHERE workspace_id = ? AND request_id = ?",
+            ).bind(workspace.to_string()).bind(request_id.to_string()).fetch_optional(write.connection()).await.map_err(storage)?;
+            if let Some((prior_id, owner, title)) = prior {
+                if owner != assistant_id.to_string() || title != input.title {
+                    return Err(WorkspaceError::IdempotencyConflict);
+                }
+                let prior_id = Uuid::parse_str(&prior_id).map_err(storage)?;
+                return load_conversation(write.connection(), workspace, prior_id).await;
             }
-            None => {
-                sqlx::query_scalar("SELECT default_model_id FROM settings WHERE workspace_id = ?")
-                    .bind(workspace.to_string())
-                    .fetch_one(write.connection())
-                    .await
-                    .map_err(storage)?
-            }
-        };
+        }
+        let assistant = load_assistant(write.connection(), workspace, assistant_id).await?;
         let title_source = if input.title.is_some() {
             "manual"
         } else {
@@ -291,10 +202,15 @@ impl WorkspaceService for Infrastructure {
         };
         let title = clean_label(input.title.as_deref().unwrap_or("新对话"), 200)?;
         let now = now()?;
-        sqlx::query("INSERT INTO conversations (id, workspace_id, folder_id, title, title_source, model_id, created_at, updated_at, last_activity_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
-            .bind(id.to_string()).bind(workspace.to_string()).bind(id_text(input.folder_id))
-            .bind(&title).bind(title_source).bind(model).bind(now).bind(now).bind(now)
+        sqlx::query("INSERT INTO conversations (id, workspace_id, assistant_id, title, title_source, system_prompt, params_json, created_at, updated_at, last_activity_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+            .bind(id.to_string()).bind(workspace.to_string()).bind(assistant_id.to_string())
+            .bind(&title).bind(title_source).bind(assistant.system_prompt).bind(serde_json::to_string(&assistant.params).map_err(storage)?).bind(now).bind(now).bind(now)
             .execute(write.connection()).await.map_err(storage)?;
+        if let Some(request_id) = input.client_request_id {
+            sqlx::query("INSERT INTO conversation_creations (workspace_id, request_id, conversation_id, assistant_id, title) VALUES (?, ?, ?, ?, ?)")
+                .bind(workspace.to_string()).bind(request_id.to_string()).bind(id.to_string()).bind(assistant_id.to_string()).bind(input.title)
+                .execute(write.connection()).await.map_err(storage)?;
+        }
         write_title_index(write.connection(), id, &title, now).await?;
         bump_data_version(write.connection())
             .await
@@ -375,8 +291,21 @@ fn summary_row(row: &SqliteRow) -> Result<ConversationSummary, WorkspaceError> {
         created_at: row.try_get("created_at").map_err(storage)?,
         updated_at: row.try_get("updated_at").map_err(storage)?,
         last_activity_at: row.try_get("last_activity_at").map_err(storage)?,
-        folder_id: optional_id(row, "folder_id")?,
-        model_id: optional_id(row, "model_id")?,
+        assistant: AssistantSummary {
+            id: id_at(row, "assistant_id")?,
+            name: row.try_get("assistant_name").map_err(storage)?,
+            model_id: optional_id(row, "assistant_model_id")?,
+            model_revision: row.try_get("assistant_model_revision").map_err(storage)?,
+            version: row.try_get("assistant_version").map_err(storage)?,
+            is_default: row.try_get("assistant_default").map_err(storage)?,
+            legacy_path: row
+                .try_get::<Option<String>, _>("assistant_path")
+                .map_err(storage)?
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(storage)?,
+        },
         preset_id: optional_id(row, "preset_id")?,
         pinned: row.try_get("pinned").map_err(storage)?,
         archived: row
@@ -385,71 +314,6 @@ fn summary_row(row: &SqliteRow) -> Result<ConversationSummary, WorkspaceError> {
             .is_some(),
         active_run,
     })
-}
-
-fn folder_row(row: &SqliteRow) -> Result<Folder, WorkspaceError> {
-    Ok(Folder {
-        id: id_at(row, "id")?,
-        parent_id: optional_id(row, "parent_id")?,
-        name: row.try_get("name").map_err(storage)?,
-        version: row.try_get("version").map_err(storage)?,
-        created_at: row.try_get("created_at").map_err(storage)?,
-        updated_at: row.try_get("updated_at").map_err(storage)?,
-    })
-}
-
-async fn load_folder(
-    connection: &mut SqliteConnection,
-    workspace: Uuid,
-    id: Uuid,
-) -> Result<Folder, WorkspaceError> {
-    let row = sqlx::query(&format!("{FOLDERS} WHERE workspace_id = ? AND id = ?"))
-        .bind(workspace.to_string())
-        .bind(id.to_string())
-        .fetch_optional(connection)
-        .await
-        .map_err(storage)?
-        .ok_or(WorkspaceError::NotFound)?;
-    folder_row(&row)
-}
-
-pub(crate) async fn require_folder(
-    connection: &mut SqliteConnection,
-    workspace: Uuid,
-    id: Option<Uuid>,
-) -> Result<(), WorkspaceError> {
-    if let Some(id) = id {
-        load_folder(connection, workspace, id).await?;
-    }
-    Ok(())
-}
-
-async fn folder_contents(
-    connection: &mut SqliteConnection,
-    id: Uuid,
-) -> Result<(Vec<String>, Vec<String>), WorkspaceError> {
-    let id = id.to_string();
-    let folders = sqlx::query_scalar("SELECT id FROM folders WHERE parent_id = ? ORDER BY id")
-        .bind(&id)
-        .fetch_all(&mut *connection)
-        .await
-        .map_err(storage)?;
-    let conversations =
-        sqlx::query_scalar("SELECT id FROM conversations WHERE folder_id = ? ORDER BY id")
-            .bind(id)
-            .fetch_all(connection)
-            .await
-            .map_err(storage)?;
-    Ok((folders, conversations))
-}
-
-fn contents_hash(folders: &[String], conversations: &[String]) -> String {
-    let mut hash = Sha256::new();
-    hash.update(folders.len().to_be_bytes());
-    for id in folders.iter().chain(conversations) {
-        hash.update(id.as_bytes());
-    }
-    URL_SAFE_NO_PAD.encode(hash.finalize())
 }
 
 pub(crate) async fn write_title_index(
@@ -573,167 +437,89 @@ fn now() -> Result<i64, WorkspaceError> {
 pub(crate) fn storage(error: impl std::fmt::Display) -> WorkspaceError {
     WorkspaceError::Storage(error.to_string())
 }
-fn folder_write_error(error: sqlx::Error) -> WorkspaceError {
-    if error
-        .as_database_error()
-        .is_some_and(|error| error.is_unique_violation())
-    {
-        WorkspaceError::NameConflict
-    } else {
-        storage(error)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use anychat_core::{ConversationRouteUpdate, RunError, RunRequest, RunService};
 
-    async fn folder(service: &Infrastructure, name: &str, parent_id: Option<Uuid>) -> Folder {
-        service
-            .create_folder(FolderWrite {
-                name: name.into(),
-                parent_id,
+    #[tokio::test]
+    async fn assistant_deletion_requires_an_empty_non_default_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = Infrastructure::open(temp.path()).await.unwrap();
+        let assistant = service
+            .create_assistant(AssistantCreate {
+                name: "研发".into(),
+                system_prompt: Some("验证配置".into()),
+                model_id: None,
+                preset_id: None,
             })
             .await
             .unwrap()
-    }
-
-    fn deletion(preview: FolderDeletePreview) -> FolderDeleteRequest {
-        FolderDeleteRequest {
-            expected_version: preview.version,
-            confirmation_token: preview.confirmation_token,
-        }
-    }
-
-    #[tokio::test]
-    async fn folder_moves_and_deletion_preserve_children_across_conflicts() {
-        let temp = tempfile::tempdir().unwrap();
-        let service = Infrastructure::open(temp.path()).await.unwrap();
-        let a = folder(&service, "Café", None).await;
-        assert!(matches!(
-            service
-                .create_folder(FolderWrite {
-                    name: "CAFE\u{301}".into(),
-                    parent_id: None
-                })
-                .await,
-            Err(WorkspaceError::NameConflict)
-        ));
-        let b = folder(&service, "Child", Some(a.id)).await;
-        let c = folder(&service, "Nested", Some(b.id)).await;
-        let duplicate = folder(&service, "child", None).await;
-        let detail = service.get_folder(c.id).await.unwrap();
+            .summary;
+        let conversation = service
+            .create_conversation_in(assistant.id, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(conversation.assistant.id, assistant.id);
         assert_eq!(
-            detail
-                .breadcrumbs
-                .iter()
-                .map(|item| item.id)
-                .collect::<Vec<_>>(),
-            vec![a.id, b.id, c.id]
+            service
+                .get_conversation_context(conversation.id)
+                .await
+                .unwrap()
+                .system_prompt,
+            "验证配置"
         );
         assert!(matches!(
             service
-                .update_folder(
-                    a.id,
-                    FolderUpdate {
-                        expected_version: a.version,
-                        parent_id: Some(Some(c.id)),
-                        name: None
-                    }
-                )
+                .delete_assistant(assistant.id, assistant.version)
                 .await,
-            Err(WorkspaceError::FolderCycle)
+            Err(WorkspaceError::AssistantInUse)
         ));
-        let first = service
-            .create_conversation_in(ConversationCreate {
-                folder_id: Some(a.id),
-                ..Default::default()
-            })
+        let default = service
+            .get_assistant(service.workspace_info().id)
             .await
-            .unwrap();
-        let preview = service.folder_delete_preview(a.id).await.unwrap();
-        assert_eq!(
-            (preview.child_folder_count, preview.conversation_count),
-            (1, 1)
-        );
+            .unwrap()
+            .summary;
         assert!(matches!(
-            service.delete_folder(a.id, deletion(preview.clone())).await,
-            Err(WorkspaceError::NameConflict)
-        ));
-        assert_eq!(
-            service.get_conversation(first.id).await.unwrap().folder_id,
-            Some(a.id)
-        );
-        let changed = service
-            .set_conversation_route(
-                first.id,
-                ConversationRouteUpdate {
-                    expected_version: first.version,
-                    folder_id: Some(None),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        let second = service
-            .create_conversation_in(ConversationCreate {
-                folder_id: Some(a.id),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        assert!(matches!(
-            service.delete_folder(a.id, deletion(preview)).await,
-            Err(WorkspaceError::ConfirmationInvalid)
+            service.delete_assistant(default.id, default.version).await,
+            Err(WorkspaceError::DefaultAssistant)
         ));
         service
-            .update_folder(
-                duplicate.id,
-                FolderUpdate {
-                    expected_version: duplicate.version,
-                    name: Some("Other".into()),
-                    parent_id: None,
-                },
-            )
+            .delete_conversation(conversation.id, conversation.version)
             .await
             .unwrap();
         service
-            .delete_folder(
-                a.id,
-                deletion(service.folder_delete_preview(a.id).await.unwrap()),
-            )
+            .delete_assistant(assistant.id, assistant.version)
             .await
             .unwrap();
-        assert_eq!(
-            service.get_folder(b.id).await.unwrap().folder.parent_id,
-            None
-        );
-        assert_eq!(
-            service.get_folder(c.id).await.unwrap().folder.parent_id,
-            Some(b.id)
-        );
-        let moved = service.get_conversation(second.id).await.unwrap();
-        assert_eq!(moved.folder_id, None);
-        assert_eq!(moved.last_activity_at, second.last_activity_at);
-        assert_eq!(changed.last_activity_at, first.last_activity_at);
     }
 
     #[tokio::test]
     async fn conversation_management_updates_index_and_honors_activity_and_pagination() {
         let temp = tempfile::tempdir().unwrap();
         let service = Infrastructure::open(temp.path()).await.unwrap();
-        let folder = folder(&service, "资料", None).await;
+        let assistant = service
+            .create_assistant(AssistantCreate {
+                name: "资料".into(),
+                system_prompt: None,
+                model_id: None,
+                preset_id: None,
+            })
+            .await
+            .unwrap()
+            .summary;
         let first = service
-            .create_conversation_in(ConversationCreate::default())
+            .create_conversation_in(service.workspace_info().id, ConversationCreate::default())
             .await
             .unwrap();
         let second = service
-            .create_conversation_in(ConversationCreate {
-                title: Some("分析".into()),
-                folder_id: Some(folder.id),
-                ..Default::default()
-            })
+            .create_conversation_in(
+                assistant.id,
+                ConversationCreate {
+                    title: Some("分析".into()),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap();
         let first = service
@@ -748,25 +534,25 @@ mod tests {
             )
             .await
             .unwrap();
-        let get_page = |scope: &str, cursor| ConversationListQuery {
-            scope: Some(scope.into()),
+        let get_page = |assistant_id, cursor| ConversationListQuery {
+            assistant_id,
             limit: Some(1),
             cursor,
             ..Default::default()
         };
         let page = service
-            .list_conversations_page(get_page("all", None))
+            .list_conversations_page(get_page(None, None))
             .await
             .unwrap();
         assert_eq!(page.items[0].id, first.id);
         assert!(matches!(
             service
-                .list_conversations_page(get_page("root", page.next_cursor.clone()))
+                .list_conversations_page(get_page(Some(assistant.id), page.next_cursor.clone()))
                 .await,
             Err(WorkspaceError::InvalidCursor)
         ));
         let next = service
-            .list_conversations_page(get_page("all", page.next_cursor))
+            .list_conversations_page(get_page(None, page.next_cursor))
             .await
             .unwrap();
         assert_eq!(next.items[0].id, second.id);
@@ -777,6 +563,8 @@ mod tests {
                     kind: "send".into(),
                     client_request_id: Uuid::new_v4(),
                     expected_conversation_version: first.version,
+                    expected_assistant_id: None,
+                    expected_assistant_model_revision: None,
                     expected_provider_revision: None,
                     expected_model_route_revision: None,
                     model_id: None,

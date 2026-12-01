@@ -18,7 +18,7 @@ const turnText = beginning + ending;
 
 export async function verifyMarkdown(fixture) {
   const { stage, request, model } = fixture;
-  const conversation = await request('/conversations', 'POST', {});
+  const conversation = await fixture.createConversation();
   const { page, context, assets, problems } = await openChat(fixture, conversation);
   const input = page.getByRole('textbox', { name: '发送消息' });
   await input.fill(prompt);
@@ -105,6 +105,7 @@ export async function verifyMarkdown(fixture) {
     const accepted = await request('/conversations/' + conversation.id + '/runs', 'POST', {
       kind: 'send', text: message, clientRequestId: randomUUID(), expectedConversationVersion: latest.version,
       modelId: model.id, expectedProviderRevision: route.providerRevision, expectedModelRouteRevision: route.modelRouteRevision,
+      expectedAssistantId: latest.assistant.id, expectedAssistantModelRevision: latest.assistant.modelRevision,
     });
     const next = await stage(message);
     for (let index = 0; index < turnText.length; index += step) {

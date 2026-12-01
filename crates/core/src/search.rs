@@ -11,9 +11,7 @@ use crate::{Page, WorkspaceError};
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SearchQuery {
     pub q: String,
-    pub scope: Option<String>,
-    pub folder_id: Option<Uuid>,
-    pub recursive: Option<bool>,
+    pub assistant_id: Option<Uuid>,
     pub archived: Option<bool>,
     pub cursor: Option<String>,
     pub limit: Option<usize>,
@@ -24,6 +22,7 @@ pub struct SearchQuery {
 pub struct SearchHit {
     pub kind: String,
     pub conversation_id: Uuid,
+    pub assistant_id: Uuid,
     pub conversation_title: String,
     pub turn_id: Option<Uuid>,
     pub run_id: Option<Uuid>,

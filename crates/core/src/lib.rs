@@ -81,12 +81,9 @@ pub struct ConversationSummary {
     pub created_at: i64,
     pub updated_at: i64,
     pub active_run: Option<ActiveRun>,
-    #[serde(default)]
-    pub model_id: Option<Uuid>,
+    pub assistant: AssistantSummary,
     #[serde(default)]
     pub preset_id: Option<Uuid>,
-    #[serde(default)]
-    pub folder_id: Option<Uuid>,
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
@@ -109,6 +106,8 @@ pub struct RunRequest {
     pub kind: String,
     pub client_request_id: Uuid,
     pub expected_conversation_version: i64,
+    pub expected_assistant_id: Option<Uuid>,
+    pub expected_assistant_model_revision: Option<i64>,
     pub expected_provider_revision: Option<i64>,
     pub expected_model_route_revision: Option<i64>,
     pub model_id: Option<Uuid>,
@@ -151,6 +150,8 @@ pub struct RunSnapshot {
     pub usage: Option<RunUsage>,
     #[serde(default)]
     pub model_name: Option<String>,
+    #[serde(default)]
+    pub provider_name: Option<String>,
     pub created_at: i64,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
@@ -230,6 +231,10 @@ pub enum RunError {
     ModelUnavailable,
     #[error("provider or model configuration changed")]
     ProviderChanged,
+    #[error("the assistant model changed")]
+    AssistantModelChanged,
+    #[error("the conversation moved to another assistant")]
+    ConversationMoved,
     #[error("only the latest turn can be changed")]
     TurnFrozen,
     #[error("only a successful answer can be selected")]
@@ -250,12 +255,14 @@ pub enum WorkspaceError {
     NotFound,
     #[error("resource version does not match")]
     VersionConflict,
-    #[error("a folder with this name already exists")]
-    NameConflict,
-    #[error("a folder cannot contain itself or one of its ancestors")]
-    FolderCycle,
-    #[error("the folder delete confirmation is invalid or expired")]
-    ConfirmationInvalid,
+    #[error("the system default assistant cannot be deleted")]
+    DefaultAssistant,
+    #[error("the assistant still owns conversations")]
+    AssistantInUse,
+    #[error("the selected model is unavailable")]
+    ModelUnavailable,
+    #[error("the request ID was reused with different input")]
+    IdempotencyConflict,
     #[error("the conversation has an active run")]
     RunActive,
     #[error("invalid workspace input")]
@@ -266,16 +273,24 @@ pub enum WorkspaceError {
 
 #[async_trait]
 pub trait WorkspaceService: Send + Sync {
-    async fn list_folders(&self, query: FolderListQuery) -> Result<Page<Folder>, WorkspaceError>;
-    async fn get_folder(&self, id: Uuid) -> Result<FolderDetails, WorkspaceError>;
-    async fn create_folder(&self, input: FolderWrite) -> Result<Folder, WorkspaceError>;
-    async fn update_folder(&self, id: Uuid, input: FolderUpdate) -> Result<Folder, WorkspaceError>;
-    async fn folder_delete_preview(&self, id: Uuid) -> Result<FolderDeletePreview, WorkspaceError>;
-    async fn delete_folder(
+    async fn list_assistants(
+        &self,
+        query: PageQuery,
+    ) -> Result<Page<AssistantSummary>, WorkspaceError>;
+    async fn get_assistant(&self, id: Uuid) -> Result<Assistant, WorkspaceError>;
+    async fn create_assistant(&self, input: AssistantCreate) -> Result<Assistant, WorkspaceError>;
+    async fn update_assistant(
         &self,
         id: Uuid,
-        input: FolderDeleteRequest,
-    ) -> Result<(), WorkspaceError>;
+        input: AssistantUpdate,
+    ) -> Result<Assistant, WorkspaceError>;
+    async fn set_assistant_model(
+        &self,
+        id: Uuid,
+        input: AssistantModelUpdate,
+    ) -> Result<AssistantSummary, WorkspaceError>;
+    async fn delete_assistant(&self, id: Uuid, expected_version: i64)
+        -> Result<(), WorkspaceError>;
     async fn list_conversations_page(
         &self,
         query: ConversationListQuery,
@@ -283,6 +298,7 @@ pub trait WorkspaceService: Send + Sync {
     async fn get_conversation(&self, id: Uuid) -> Result<ConversationSummary, WorkspaceError>;
     async fn create_conversation_in(
         &self,
+        assistant_id: Uuid,
         input: ConversationCreate,
     ) -> Result<ConversationSummary, WorkspaceError>;
     async fn page_turns(&self, id: Uuid, query: TurnListQuery) -> Result<TurnPage, WorkspaceError>;

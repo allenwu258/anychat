@@ -16,6 +16,7 @@ use tokio::sync::{broadcast, Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+mod assistants;
 mod backup;
 mod chat;
 mod history;
@@ -244,7 +245,7 @@ impl Infrastructure {
         .fetch_one(&mut *transaction)
         .await?;
         let settings = sqlx::query_as::<_, (i64, Option<String>, String, String, i64, i64)>(
-            "SELECT remote_enabled, default_model_id, theme, send_shortcut, version, updated_at FROM settings WHERE workspace_id = ?",
+            "SELECT s.remote_enabled, a.model_id, s.theme, s.send_shortcut, s.version, s.updated_at FROM settings s JOIN assistants a ON a.workspace_id = s.workspace_id AND a.is_default = 1 WHERE s.workspace_id = ?",
         )
         .bind(&row.0)
         .fetch_one(&mut *transaction)
@@ -422,6 +423,10 @@ async fn initialize_workspace(pool: &Pool<Sqlite>) -> Result<WorkspaceInfo, Infr
             .bind(now)
             .execute(&mut *transaction)
             .await?;
+        sqlx::query("INSERT INTO assistants (id, workspace_id, name, name_key, is_default, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)")
+            .bind(id.to_string()).bind(id.to_string())
+            .bind("默认助手").bind("默认助手").bind(now).bind(now)
+            .execute(&mut *transaction).await?;
         let preset_id = chat::builtin_preset_id(id);
         sqlx::query(
             "INSERT INTO assistant_presets (id, workspace_id, name, system_prompt, params_json, version, created_at, updated_at, builtin) VALUES (?, ?, ?, '', '{}', 1, ?, ?, 1)",
@@ -491,7 +496,7 @@ mod tests {
         .fetch_one(infrastructure.pool())
         .await
         .unwrap();
-        assert_eq!(migration_version, 4);
+        assert_eq!(migration_version, 5);
 
         let preset_count = sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM assistant_presets WHERE workspace_id = ? AND name = ?",
@@ -586,7 +591,7 @@ mod tests {
         let conversation_id = Uuid::new_v4();
         let now = unix_time_millis().unwrap();
         let mut transaction = infrastructure.begin_write().await.unwrap();
-        sqlx::query("INSERT INTO conversations (id, workspace_id, title, created_at, updated_at, last_activity_at) VALUES (?, ?, 'Search fixture', ?, ?, ?)")
+        sqlx::query("INSERT INTO conversations (id, workspace_id, assistant_id, title, created_at, updated_at, last_activity_at) VALUES (?1, ?2, ?2, 'Search fixture', ?3, ?4, ?5)")
             .bind(conversation_id.to_string())
             .bind(infrastructure.workspace_info().id.to_string())
             .bind(now)
@@ -697,7 +702,7 @@ mod tests {
         let turn_id = Uuid::new_v4();
         let now = unix_time_millis().unwrap();
         let mut transaction = infrastructure.begin_write().await.unwrap();
-        sqlx::query("INSERT INTO conversations (id, workspace_id, title, created_at, updated_at, last_activity_at) VALUES (?, ?, 'Snapshot test', ?, ?, ?)")
+        sqlx::query("INSERT INTO conversations (id, workspace_id, assistant_id, title, created_at, updated_at, last_activity_at) VALUES (?1, ?2, ?2, 'Snapshot test', ?3, ?4, ?5)")
             .bind(conversation_id.to_string())
             .bind(infrastructure.workspace_info().id.to_string())
             .bind(now)

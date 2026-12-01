@@ -37,6 +37,16 @@ fn command(preview: &RestorePreview) -> RestoreCommit {
     }
 }
 
+fn downgrade_empty_owners(backup: &mut Value) {
+    backup["formatVersion"] = json!(2);
+    backup["workspace"]
+        .as_object_mut()
+        .unwrap()
+        .remove("assistants");
+    backup["workspace"]["folders"] = json!([]);
+    backup["workspace"]["settings"]["defaultModelId"] = Value::Null;
+}
+
 #[tokio::test]
 async fn backup_round_trips_records_across_workspaces_and_sanitizes_active_calls() {
     let root = tempfile::tempdir().unwrap();
@@ -73,18 +83,26 @@ async fn backup_round_trips_records_across_workspaces_and_sanitizes_active_calls
         .bind(&slot).bind(&provider).execute(write.connection()).await.unwrap();
     sqlx::query("INSERT INTO models(id, workspace_id, provider_id, upstream_id, display_name, source, created_at, updated_at) VALUES (?, ?, ?, 'gpt', 'GPT', 'manual', 1, 1)")
         .bind(&model).bind(&workspace).bind(&provider).execute(write.connection()).await.unwrap();
-    sqlx::query("UPDATE settings SET remote_enabled = 1, default_model_id = ?")
+    sqlx::query("UPDATE settings SET remote_enabled = 1")
+        .execute(write.connection())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE assistants SET model_id = ? WHERE is_default = 1")
         .bind(&model)
         .execute(write.connection())
         .await
         .unwrap();
-    for (id, parent, name) in [(&folder, None, "资料"), (&child, Some(&folder), "项目")] {
-        sqlx::query("INSERT INTO folders(id, workspace_id, parent_id, name, name_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, 1)")
-            .bind(id).bind(&workspace).bind(parent).bind(name).bind(name).execute(write.connection()).await.unwrap();
+    for (id, name, path) in [
+        (&folder, "资料", json!(["资料"])),
+        (&child, "项目", json!(["资料", "项目"])),
+    ] {
+        sqlx::query("INSERT INTO assistants(id, workspace_id, name, name_key, model_id, legacy_path_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, 1)")
+            .bind(id).bind(&workspace).bind(name).bind(name).bind(&model).bind(path.to_string())
+            .execute(write.connection()).await.unwrap();
     }
     let built_in = crate::chat::builtin_preset_id(source.workspace_info().id);
-    sqlx::query("INSERT INTO conversations(id, workspace_id, folder_id, title, preset_id, model_id, next_turn_no, created_at, updated_at, last_activity_at) VALUES (?, ?, ?, '备份对话', ?, ?, 3, 1, 1, 1)")
-        .bind(&conversation).bind(&workspace).bind(&child).bind(built_in.to_string()).bind(&model)
+    sqlx::query("INSERT INTO conversations(id, workspace_id, assistant_id, title, preset_id, next_turn_no, created_at, updated_at, last_activity_at) VALUES (?, ?, ?, '备份对话', ?, 3, 1, 1, 1)")
+        .bind(&conversation).bind(&workspace).bind(&child).bind(built_in.to_string())
         .execute(write.connection()).await.unwrap();
     sqlx::query("INSERT INTO drafts(conversation_id, body, version, updated_at) VALUES (?, '保留的草稿', 3, 1)")
         .bind(&conversation).execute(write.connection()).await.unwrap();
@@ -172,7 +190,19 @@ async fn backup_round_trips_records_across_workspaces_and_sanitizes_active_calls
         "思考内容"
     );
     let mut legacy = backup.clone();
+    downgrade_empty_owners(&mut legacy);
     legacy["formatVersion"] = json!(1);
+    legacy["workspace"]["settings"]["defaultModelId"] = json!(model);
+    legacy["workspace"]["folders"] = json!([
+        {"id": folder, "parentId": null, "name": "资料", "nameKey": "资料", "version": 1, "createdAt": 1, "updatedAt": 1},
+        {"id": child, "parentId": folder, "name": "项目", "nameKey": "项目", "version": 1, "createdAt": 1, "updatedAt": 1}
+    ]);
+    let legacy_conversation = legacy["workspace"]["conversations"][0]
+        .as_object_mut()
+        .unwrap();
+    legacy_conversation.remove("assistantId");
+    legacy_conversation.insert("folderId".into(), json!(child));
+    legacy_conversation.insert("modelId".into(), Value::Null);
     for run in legacy["workspace"]["runs"].as_array_mut().unwrap() {
         run.as_object_mut().unwrap().remove("reasoning");
     }
@@ -235,7 +265,7 @@ async fn backup_round_trips_records_across_workspaces_and_sanitizes_active_calls
         .preview_restore(session, upload(&backup))
         .await
         .unwrap();
-    assert_eq!(preview.counts.folders, 2);
+    assert_eq!(preview.counts.assistants, 3);
     assert_eq!(preview.counts.runs, 3);
     assert_eq!(preview.counts.run_context_items, 1);
     let restored = target
@@ -271,9 +301,7 @@ async fn backup_round_trips_records_across_workspaces_and_sanitizes_active_calls
         .search(SearchQuery {
             q: "重点搜索".into(),
             archived: None,
-            scope: None,
-            folder_id: None,
-            recursive: None,
+            assistant_id: None,
             cursor: None,
             limit: None,
         })
@@ -300,12 +328,13 @@ async fn invalid_stale_or_failed_restore_preserves_the_workspace() {
     let service = Infrastructure::open(root.path()).await.unwrap();
     let session = owner(&service);
     let mut backup = export(&service).await;
-    backup["formatVersion"] = json!(3);
+    backup["formatVersion"] = json!(4);
     assert!(matches!(
         service.preview_restore(session, upload(&backup)).await,
         Err(BackupError::UnsupportedFormat)
     ));
-    backup["formatVersion"] = json!(2);
+    let current = export(&service).await;
+    downgrade_empty_owners(&mut backup);
     let a = Uuid::new_v4();
     let b = Uuid::new_v4();
     backup["workspace"]["folders"] = json!([
@@ -316,7 +345,7 @@ async fn invalid_stale_or_failed_restore_preserves_the_workspace() {
         service.preview_restore(session, upload(&backup)).await,
         Err(BackupError::Invalid(_))
     ));
-    backup["workspace"]["folders"] = json!([]);
+    let backup = current;
     let preview = service
         .preview_restore(session, upload(&backup))
         .await
@@ -376,8 +405,8 @@ async fn sqlite_full_rolls_back_a_restore_after_deletion_started() {
     let mut archive = export(&service).await;
     let conversation = Uuid::new_v4();
     archive["workspace"]["conversations"] = json!([{
-        "id": conversation, "folderId": null, "title": "Imported", "titleSource": "manual",
-        "pinned": false, "archivedAt": null, "modelId": null, "presetId": null, "systemPrompt": "",
+        "id": conversation, "assistantId": service.workspace_info().id, "title": "Imported", "titleSource": "manual",
+        "pinned": false, "archivedAt": null, "presetId": null, "systemPrompt": "",
         "params": {}, "historyTurnLimit": 32, "nextTurnNo": 1, "version": 1,
         "createdAt": 1, "updatedAt": 1, "lastActivityAt": 1
     }]);

@@ -1,3 +1,25 @@
+export type AssistantSummary = {
+  id: string;
+  name: string;
+  modelId: string | null;
+  modelRevision: number;
+  version: number;
+  isDefault: boolean;
+  legacyPath: string[] | null;
+};
+
+export type Assistant = AssistantSummary & { systemPrompt: string };
+
+export type ModelRoute = {
+  id: string;
+  displayName: string;
+  providerName: string;
+  connectionKind: 'local' | 'remote';
+  providerRevision: number;
+  modelRouteRevision: number;
+  chatMode: 'supported' | 'manual_unverified';
+};
+
 export type ActiveRun = {
   runId: string;
   state: string;
@@ -11,9 +33,8 @@ export type ConversationSummary = {
   createdAt: number;
   updatedAt: number;
   activeRun: ActiveRun | null;
-  modelId: string | null;
+  assistant: AssistantSummary;
   presetId: string | null;
-  folderId: string | null;
   pinned: boolean;
   archived: boolean;
   lastActivityAt: number;
@@ -53,6 +74,7 @@ export type RunSnapshot = RunOutput & {
   finishReason: string | null;
   usage: { inputTokens?: number; outputTokens?: number; totalTokens?: number; cachedInputTokens?: number; reasoningTokens?: number } | null;
   modelName: string | null;
+  providerName?: string | null;
   createdAt: number;
   startedAt: number | null;
   finishedAt: number | null;

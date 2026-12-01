@@ -241,7 +241,9 @@ impl Infrastructure {
         sqlx::query("INSERT OR IGNORE INTO credential_cleanup(slot_id, queued_at) SELECT id, ? FROM credential_slots")
             .bind(now).execute(&mut *transaction).await.map_err(storage)?;
         for statement in [
+            "DELETE FROM conversation_creations",
             "DELETE FROM conversations",
+            "DELETE FROM assistants",
             "DELETE FROM settings",
             "DELETE FROM assistant_presets",
             "DELETE FROM providers",
@@ -250,13 +252,6 @@ impl Infrastructure {
                 .execute(&mut *transaction)
                 .await
                 .map_err(storage)?;
-        }
-        loop {
-            let deleted = sqlx::query("DELETE FROM folders AS parent WHERE NOT EXISTS(SELECT 1 FROM folders child WHERE child.workspace_id = parent.workspace_id AND child.parent_id = parent.id)")
-                .execute(&mut *transaction).await.map_err(storage)?;
-            if deleted.rows_affected() == 0 {
-                break;
-            }
         }
         for table in TABLES {
             let sql = table.copy_sql();
@@ -358,10 +353,20 @@ async fn import_records(
     file: std::fs::File,
     workspace: Uuid,
 ) -> Result<(u32, BackupCounts), BackupError> {
-    MIGRATOR
-        .run_direct(&mut *connection)
+    let (file, format_version) = tokio::task::spawn_blocking(move || {
+        let mut file = file;
+        let version = format::version(&mut file)?;
+        Ok::<_, BackupError>((file, version))
+    })
+    .await
+    .map_err(storage)??;
+    let legacy = format_version < 3;
+    let legacy_migrator = crate::migrations::legacy_backup_migrator(&MIGRATOR);
+    let import_migrator = if legacy { &legacy_migrator } else { &MIGRATOR };
+    crate::migrations::apply(connection, import_migrator, !legacy)
         .await
         .map_err(storage)?;
+    let tables = format::tables(format_version);
     let mut transaction = connection.begin().await.map_err(storage)?;
     let workspace = workspace.to_string();
     sqlx::query("INSERT INTO workspaces (id, epoch, created_at) VALUES (?, ?, 0)")
@@ -374,13 +379,13 @@ async fn import_records(
         .execute(&mut *transaction)
         .await
         .map_err(storage)?;
-    let statements: Vec<_> = TABLES.iter().map(format::Table::import_sql).collect();
+    let statements: Vec<_> = tables.iter().map(format::Table::import_sql).collect();
     let (sender, mut rows) = mpsc::channel(2);
-    let parser = tokio::task::spawn_blocking(move || format::read(file, sender));
+    let parser = tokio::task::spawn_blocking(move || format::read(file, sender, format_version));
     let mut counts = [0; 10];
     while let Some(format::Record(index, record)) = rows.recv().await {
         let mut query = sqlx::query(&statements[index]).bind(record);
-        if TABLES[index].scoped {
+        if tables[index].scoped {
             query = query.bind(&workspace);
         }
         query
@@ -389,19 +394,34 @@ async fn import_records(
             .map_err(import_error)?;
         counts[index] += 1;
     }
-    let format_version = parser.await.map_err(storage)??;
+    parser.await.map_err(storage)??;
     check_foreign_keys(&mut transaction).await?;
-    validate_relationships(&mut transaction).await?;
+    validate_relationships(&mut transaction, legacy).await?;
+    let migrated_root_conversations = if legacy {
+        sqlx::query_scalar("SELECT count(*) FROM conversations WHERE folder_id IS NULL")
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(storage)?
+    } else {
+        0
+    };
     transaction.commit().await.map_err(import_error)?;
-    let [_, providers, models, assistant_presets, folders, conversations, drafts, turns, runs, run_context_items] =
+    let [_, providers, models, assistant_presets, owners, conversations, drafts, turns, runs, run_context_items] =
         counts;
+    if legacy {
+        crate::migrations::apply(connection, &MIGRATOR, true)
+            .await
+            .map_err(|error| BackupError::Invalid(error.to_string()))?;
+    }
     Ok((
         format_version,
         BackupCounts {
             providers,
             models,
             assistant_presets,
-            folders,
+            assistants: owners + u64::from(legacy),
+            migrated_folders: if legacy { owners } else { 0 },
+            migrated_root_conversations,
             conversations,
             drafts,
             turns,
@@ -411,10 +431,20 @@ async fn import_records(
     ))
 }
 
-async fn validate_relationships(connection: &mut SqliteConnection) -> Result<(), BackupError> {
+async fn validate_relationships(
+    connection: &mut SqliteConnection,
+    legacy: bool,
+) -> Result<(), BackupError> {
+    let ownership = if legacy {
+        ("folder cycle", "WITH RECURSIVE tree(id) AS (SELECT id FROM folders WHERE parent_id IS NULL UNION ALL SELECT f.id FROM folders f JOIN tree ON f.parent_id = tree.id) SELECT (SELECT count(*) FROM tree) <> (SELECT count(*) FROM folders)")
+    } else {
+        (
+            "missing default assistant",
+            "SELECT count(*) <> 1 FROM assistants WHERE is_default = 1",
+        )
+    };
     let rules = [
-        ("built-in assistant", "SELECT count(*) <> 1 FROM assistant_presets WHERE builtin = 1"),
-        ("folder cycle", "WITH RECURSIVE tree(id) AS (SELECT id FROM folders WHERE parent_id IS NULL UNION ALL SELECT f.id FROM folders f JOIN tree ON f.parent_id = tree.id) SELECT (SELECT count(*) FROM tree) <> (SELECT count(*) FROM folders)"),
+        ownership,
         ("selected answer", "SELECT EXISTS(SELECT 1 FROM turns t LEFT JOIN runs r ON r.id = t.selected_run_id WHERE (r.id IS NOT NULL AND r.state <> 'succeeded') OR (t.selected_run_id IS NULL AND EXISTS(SELECT 1 FROM runs successful WHERE successful.turn_id = t.id AND successful.state = 'succeeded')))"),
         ("conversation turn sequence", "SELECT EXISTS(SELECT 1 FROM conversations c WHERE c.next_turn_no <= (SELECT COALESCE(max(t.turn_no), 0) FROM turns t WHERE t.conversation_id = c.id))"),
         ("context order", "SELECT EXISTS(SELECT 1 FROM run_context_items i JOIN runs target ON target.id = i.run_id JOIN turns current ON current.id = target.turn_id JOIN turns source ON source.id = i.source_turn_id JOIN runs answer ON answer.id = i.source_run_id LEFT JOIN run_context_items previous ON previous.run_id = i.run_id AND previous.position = i.position - 1 LEFT JOIN turns preceding ON preceding.id = previous.source_turn_id WHERE answer.state <> 'succeeded' OR source.turn_no >= current.turn_no OR (i.position > 0 AND (preceding.id IS NULL OR preceding.turn_no >= source.turn_no)))"),

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { api, apiResponse, saveDownload } from '../runs/api';
 
 const countLabels = {
-  providers: 'Provider', models: '模型', assistantPresets: '助手预设', folders: '文件夹',
+  providers: 'Provider', models: '模型', assistantPresets: '助手预设', assistants: '助手', migratedFolders: '升级的文件夹', migratedRootConversations: '迁入默认助手的会话',
   conversations: '对话', drafts: '草稿', turns: '轮次', runs: '回答版本', runContextItems: '上下文引用',
 };
 const maxBackupBytes = 128 * 1024 * 1024;
@@ -43,7 +43,7 @@ export function WorkspaceBackup({ epoch, onClose, onRestored }: {
     setError('');
     setBusy('download');
     try {
-      await saveDownload(await apiResponse('/api/v1/backup', epoch), 'anychat-workspace-v2.json');
+      await saveDownload(await apiResponse('/api/v1/backup', epoch), 'anychat-workspace-v3.json');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '无法下载工作区备份。');
     } finally {

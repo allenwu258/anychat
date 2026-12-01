@@ -23,12 +23,12 @@ pub(super) async fn run(
     workspace: &Path,
     migrator: &Migrator,
 ) -> Result<(), InfrastructureError> {
-    let mut connection = pool.acquire().await?;
+    let mut connection = sqlx::SqliteConnection::connect_with(&pool.connect_options()).await?;
     let (has_data, has_history): (bool, bool) = sqlx::query_as(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'),
                 EXISTS(SELECT 1 FROM sqlite_schema WHERE name = '_sqlx_migrations' AND type = 'table')",
     )
-    .fetch_one(&mut *connection)
+    .fetch_one(&mut connection)
     .await?;
     let applied = if has_history {
         if let Some(version) = connection.dirty_version().await? {
@@ -69,27 +69,66 @@ pub(super) async fn run(
         None
     };
 
-    // SQLx applies individual migrations in savepoints. The outer transaction
-    // keeps the complete upgrade and its migration history atomic.
-    let result = async {
-        let mut transaction = connection.begin().await?;
-        let compatible = compatible_checksums(migrator, &applied);
-        compatible
-            .as_ref()
-            .unwrap_or(migrator)
-            .run_direct(&mut *transaction)
-            .await?;
-        check_foreign_keys(&mut transaction).await?;
-        transaction.commit().await?;
-        Ok(())
-    }
-    .await;
+    let compatible = compatible_checksums(migrator, &applied);
+    let migrator = compatible.as_ref().unwrap_or(migrator);
+    let rebuild =
+        pending && applied.last().is_none_or(|entry| entry.version < 5) && expected.contains(&5);
+    let result = apply(&mut connection, migrator, rebuild).await;
     match (result, backup) {
         (Err(source), Some(backup)) => Err(InfrastructureError::UpgradeFailed {
             backup,
             source: Box::new(source),
         }),
         (result, _) => result,
+    }
+}
+
+/// The table rebuild requires a private connection. Validate foreign keys
+/// before committing, then restore enforcement before reusing that connection.
+pub(super) async fn apply(
+    connection: &mut sqlx::SqliteConnection,
+    migrator: &Migrator,
+    rebuild: bool,
+) -> Result<(), InfrastructureError> {
+    if rebuild {
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut *connection)
+            .await?;
+    }
+    let result = async {
+        let mut transaction = connection.begin().await?;
+        if let Err(error) = migrator.run_direct(&mut *transaction).await {
+            transaction.rollback().await?;
+            return Err(error.into());
+        }
+        if let Err(error) = check_foreign_keys(&mut transaction).await {
+            transaction.rollback().await?;
+            return Err(error);
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+    .await;
+    if rebuild {
+        sqlx::query("PRAGMA foreign_keys = ON")
+            .execute(&mut *connection)
+            .await?;
+    }
+    result
+}
+
+pub(super) fn legacy_backup_migrator(migrator: &Migrator) -> Migrator {
+    Migrator {
+        migrations: Cow::Owned(
+            migrator
+                .iter()
+                .filter(|migration| migration.version <= 4)
+                .cloned()
+                .collect(),
+        ),
+        ignore_missing: migrator.ignore_missing,
+        locking: migrator.locking,
+        no_tx: migrator.no_tx,
     }
 }
 

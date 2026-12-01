@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "anychat-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "futures-core",
@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "anychat-desktop"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anychat-runtime",
  "tauri",
@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "anychat-infra"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anychat-core",
  "async-stream",
@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "anychat-launcher"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anychat-runtime",
  "if-addrs",
@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "anychat-local-api"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anychat-core",
  "async-stream",
@@ -135,11 +135,12 @@ dependencies = [
 
 [[package]]
 name = "anychat-runtime"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anychat-core",
  "anychat-infra",
  "anychat-local-api",
+ "async-stream",
  "axum",
  "axum-server",
  "dirs 6.0.0",

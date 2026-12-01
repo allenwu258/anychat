@@ -1,10 +1,11 @@
 import { FormEvent, useEffect, useRef, useState } from 'react';
 import { api, apiResponse, ApiError, saveDownload } from '../runs/api';
-import type { Page, WorkspaceScope } from './WorkspaceNavigation';
+import type { Page } from './WorkspaceNavigation';
 
 export type SearchHit = {
   kind: 'title' | 'user' | 'assistant';
   conversationId: string;
+  assistantId: string;
   conversationTitle: string;
   turnId: string | null;
   runId: string | null;
@@ -24,17 +25,15 @@ function highlightedSnippet(hit: SearchHit) {
   </>;
 }
 
-export function WorkspaceSearch({ epoch, scope, folderId, initialArchived, onOpen, onClose }: {
+export function WorkspaceSearch({ epoch, assistantId, initialArchived, onOpen, onClose }: {
   epoch: string;
-  scope: WorkspaceScope;
-  folderId: string | null;
+  assistantId: string | null;
   initialArchived: boolean;
   onOpen: (hit: SearchHit) => void;
   onClose: () => void;
 }) {
   const [text, setText] = useState('');
-  const [searchScope, setSearchScope] = useState<'all' | 'root' | 'folder'>(() => scope === 'folder' && folderId ? 'folder' : scope === 'root' ? 'root' : 'all');
-  const [recursive, setRecursive] = useState(true);
+  const [searchScope, setSearchScope] = useState<'all' | 'assistant'>(assistantId ? 'assistant' : 'all');
   const [archived, setArchived] = useState(initialArchived);
   const [results, setResults] = useState<Page<SearchHit> | null>(null);
   const [error, setError] = useState('');
@@ -50,11 +49,8 @@ export function WorkspaceSearch({ epoch, scope, folderId, initialArchived, onOpe
   }, []);
 
   async function search(cursor?: string) {
-    const query = new URLSearchParams({ q: text.trim(), scope: searchScope, archived: String(archived) });
-    if (searchScope === 'folder' && folderId) {
-      query.set('folderId', folderId);
-      query.set('recursive', String(recursive));
-    }
+    const query = new URLSearchParams({ q: text.trim(), archived: String(archived) });
+    if (searchScope === 'assistant' && assistantId) query.set('assistantId', assistantId);
     const filter = query.toString();
     if (cursor && filter !== lastQuery.current) return;
     if (cursor) query.set('cursor', cursor);
@@ -105,10 +101,9 @@ export function WorkspaceSearch({ epoch, scope, folderId, initialArchived, onOpe
       <label>搜索范围<select value={searchScope} onChange={(event) => {
         setSearchScope(event.target.value as typeof searchScope); clearResults();
       }}>
-        <option value="all">全工作区</option><option value="root">根目录</option>
-        {folderId && <option value="folder">当前文件夹</option>}
+        <option value="all">全工作区</option>
+        {assistantId && <option value="assistant">当前助手</option>}
       </select></label>
-      {searchScope === 'folder' && <label><input type="checkbox" checked={recursive} onChange={(event) => { setRecursive(event.target.checked); clearResults(); }} />包含子文件夹</label>}
       <label><input type="checkbox" checked={archived} onChange={(event) => { setArchived(event.target.checked); clearResults(); }} />搜索已归档对话</label>
       <button className="primary-button" type="submit" disabled={!text.trim() || busy}>搜索</button>
     </form>

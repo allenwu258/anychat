@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { copyFile, mkdir, readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -96,11 +97,65 @@ async function service(directory = data, executable = launcher) {
   } };
 }
 
+const upstream = createServer(async (request, response) => {
+  try {
+    if (request.url === '/api/tags') {
+      response.setHeader('Content-Type', 'application/json');
+      response.end(JSON.stringify({ models: [{ name: 'fixture:a' }, { name: 'fixture:b' }] }));
+      return;
+    }
+    assert.equal(request.url, '/api/chat');
+    const body = JSON.parse(Buffer.concat(await Array.fromAsync(request)));
+    const text = body.messages.at(-1).content;
+    response.setHeader('Content-Type', 'application/x-ndjson');
+    response.write(JSON.stringify({ message: { thinking: '本地模拟思考。' }, done: false }) + '\n');
+    response.write(JSON.stringify({ message: { content: text }, done: false }) + '\n');
+    if (text.startsWith('模拟进程意外退出')) await delay(5_000);
+    response.end(JSON.stringify({ done: true, done_reason: 'stop' }) + '\n');
+  } catch (cause) { response.destroy(cause); }
+});
+
+async function addFixtureModels(request) {
+  const provider = await request('/providers', 'POST', {
+    name: 'Release fixture', baseUrl: 'http://127.0.0.1:' + upstream.address().port + '/api',
+    protocol: 'ollama_chat', connectionKind: 'local', authKind: 'none', compatOptions: {},
+  });
+  const path = '/providers/' + provider.id + '/models';
+  const first = await request(path, 'POST', { expectedProviderVersion: provider.version, upstreamId: 'fixture:a', displayName: 'Release A' });
+  const second = await request(path, 'POST', { expectedProviderVersion: provider.version, upstreamId: 'fixture:b', displayName: 'Release B' });
+  return [first.id, second.id];
+}
+
+async function setModel(request, assistant, modelId) {
+  return request('/assistants/' + assistant.id + '/model', 'PATCH', { modelId, expectedModelRevision: assistant.modelRevision });
+}
+
+async function createConversation(request, assistant, title) {
+  return request('/assistants/' + assistant.id + '/conversations', 'POST', { title, clientRequestId: randomUUID() });
+}
+
+async function runRoute(request, conversation) {
+  const { models } = await request('/chat-options');
+  const current = await request('/conversations/' + conversation.id);
+  const model = models.find((item) => item.id === (current.assistant?.modelId ?? current.modelId));
+  const route = { expectedConversationVersion: current.version };
+  if (current.assistant) {
+    route.expectedAssistantId = current.assistant.id;
+    route.expectedAssistantModelRevision = current.assistant.modelRevision;
+  }
+  if (model) {
+    route.modelId = model.id;
+    route.expectedProviderRevision = model.providerRevision;
+    route.expectedModelRouteRevision = model.modelRouteRevision;
+  }
+  return route;
+}
+
 async function recoverAfterCrash(serviceBeforeCrash, conversation) {
   const { request } = serviceBeforeCrash;
   const accepted = await request('/conversations/' + conversation.id + '/runs', 'POST', {
     kind: 'send', text: '模拟进程意外退出'.repeat(100), clientRequestId: randomUUID(),
-    expectedConversationVersion: conversation.version,
+    ...await runRoute(request, conversation),
   });
   const runPath = '/runs/' + accepted.runId;
   let observed;
@@ -128,7 +183,7 @@ async function recoverAfterCrash(serviceBeforeCrash, conversation) {
 async function completeRun(request, conversation, text) {
   const { runId } = await request('/conversations/' + conversation.id + '/runs', 'POST', {
     kind: 'send', text, clientRequestId: randomUUID(),
-    expectedConversationVersion: conversation.version,
+    ...await runRoute(request, conversation),
   });
   const deadline = performance.now() + 8_000;
   let full;
@@ -142,8 +197,8 @@ async function completeRun(request, conversation, text) {
   return full;
 }
 
-async function verifyCompletedRun({ request }) {
-  const conversation = await request('/conversations', 'POST', { title: '完整思考验收' });
+async function verifyCompletedRun({ request }, assistant, secondModel) {
+  const conversation = await createConversation(request, assistant, '完整思考验收');
   const full = await completeRun(request, conversation, '发布版完整运行');
   const { runId } = full;
   assert.equal(full.reasoning.text, '本地模拟思考。');
@@ -155,12 +210,26 @@ async function verifyCompletedRun({ request }) {
   assert.equal(summary.text, full.text);
   assert.equal(summary.reasoning.text, undefined);
   const backup = await request('/backup');
-  assert.equal(backup.formatVersion, 2);
+  assert.equal(backup.formatVersion, 3);
   const saved = backup.workspace.runs.find((item) => item.id === runId);
   assert.equal(saved.body, full.text);
   assert.equal(saved.revision, full.revision);
   assert.equal(saved.reasoning.text, full.reasoning.text);
   assert.equal(saved.reasoning.answerStartedAt, full.answerStartedAt);
+  const beforeSwitch = await runRoute(request, conversation);
+  const nextOwner = await setModel(request, assistant, secondModel);
+  await assert.rejects(request('/conversations/' + conversation.id + '/runs', 'POST', {
+    ...beforeSwitch, kind: 'send', text: '过期模型选择', clientRequestId: randomUUID(),
+  }), /409.*ASSISTANT_MODEL_CHANGED/);
+  const later = await completeRun(request, conversation, '换模型继续这轮对话');
+  assert.equal(full.modelName, 'Release A');
+  assert.equal(later.modelName, 'Release B');
+  assert.equal(later.providerName, 'Release fixture');
+  const context = await request('/runs/' + later.runId + '/context');
+  assert.equal(context.items[0].sourceRunId, full.runId);
+  const also = await createConversation(request, nextOwner, '同助手的另一会话');
+  assert.equal(also.assistant.modelId, secondModel);
+
 }
 
 async function verifyRollback(previousBundle) {
@@ -168,7 +237,11 @@ async function verifyRollback(previousBundle) {
   const upgradeData = join(data, 'upgrade');
   const workspace = join(upgradeData, 'workspace');
   const original = await service(upgradeData, previous);
-  const conversation = await original.request('/conversations', 'POST', { title: '迁移回退验收' });
+  const [firstModel] = await addFixtureModels(original.request);
+  const parent = await original.request('/folders', 'POST', { name: '旧目录' });
+  const folder = await original.request('/folders', 'POST', { name: '子目录', parentId: parent.id });
+  const conversation = await original.request('/conversations', 'POST', { title: '迁移回退验收', folderId: folder.id });
+  const root = await original.request('/conversations', 'POST', { title: '旧根级会话' });
   const answerQuery = '迁移回退历史标记';
   const history = await completeRun(original.request, conversation, answerQuery);
   const encodedQuery = '/search?q=' + encodeURIComponent(answerQuery);
@@ -183,14 +256,19 @@ async function verifyRollback(previousBundle) {
   const expected = '升级前草稿';
   await original.request('/conversations/' + conversation.id + '/draft', 'PUT', { expectedVersion: 0, body: expected });
   const before = await original.request('/backup');
-  assert.equal(before.formatVersion, 1, 'Previous release must predate the reasoning migration');
+  assert([1, 2].includes(before.formatVersion));
   await original.stop();
 
   const upgraded = await service(upgradeData);
   assert.equal(upgraded.session.workspaceId, original.session.workspaceId);
   await checkHistory(upgraded);
   const upgradedBackup = await upgraded.request('/backup');
-  assert.equal(upgradedBackup.formatVersion, 2);
+  assert.equal(upgradedBackup.formatVersion, 3);
+  const migrated = await upgraded.request('/conversations/' + conversation.id);
+  assert.equal(migrated.assistant.id, folder.id);
+  assert.equal(migrated.assistant.modelId, firstModel);
+  assert.deepEqual(migrated.assistant.legacyPath, ['旧目录', '子目录']);
+  assert.equal((await upgraded.request('/conversations/' + root.id)).assistant.isDefault, true);
   assert.equal(upgradedBackup.workspace.drafts.find((draft) => draft.conversationId === conversation.id).body, expected);
   await upgraded.stop();
 
@@ -205,11 +283,25 @@ async function verifyRollback(previousBundle) {
   assert.equal(rolledBack.session.workspaceId, original.session.workspaceId);
   await checkHistory(rolledBack);
   const restored = await rolledBack.request('/backup');
-  assert.equal(restored.formatVersion, 1);
+  assert.equal(restored.formatVersion, before.formatVersion);
   assert.deepEqual(restored.workspace.conversations, before.workspace.conversations);
   assert.deepEqual(restored.workspace.drafts, before.workspace.drafts);
   await rolledBack.stop();
-  return { originalFormat: before.formatVersion, upgradedFormat: upgradedBackup.formatVersion,
+
+  const restoreData = join(data, 'restore-legacy-json');
+  const target = await service(restoreData);
+  const preview = await target.request('/restore/preview', 'POST', before);
+  assert.equal(preview.counts.assistants, 3);
+  assert.equal(preview.counts.migratedRootConversations, 1);
+  await target.request('/restore/commit', 'POST', {
+    restoreId: preview.restoreId, expectedWorkspaceDataVersion: preview.workspaceDataVersion,
+  });
+  await target.stop();
+  const imported = await service(restoreData);
+  await checkHistory(imported);
+  assert.equal((await imported.request('/conversations/' + conversation.id)).assistant.modelId, firstModel);
+  await imported.stop();
+  return { restoredLegacyJson: true, originalFormat: before.formatVersion, upgradedFormat: upgradedBackup.formatVersion,
     rollbackFormat: restored.formatVersion, historyAndSearch: true, copy };
 }
 
@@ -217,7 +309,7 @@ async function benchmark() {
   const setup = await service();
   const archive = await setup.request('/backup');
   const { workspace } = archive;
-  workspace.folders = [];
+  const assistantId = workspace.assistants.find((item) => item.isDefault).id;
   workspace.conversations = [];
   workspace.drafts = [];
   workspace.turns = [];
@@ -227,8 +319,8 @@ async function benchmark() {
   const sharedTimes = { createdAt: time, updatedAt: time };
   for (let index = 0; index < 10000; index++) {
     const id = randomUUID();
-    workspace.conversations.push({ id, folderId: null, title: `中文项目记录 ${index}`,
-      titleSource: 'manual', pinned: false, archivedAt: null, modelId: null, presetId: null,
+    workspace.conversations.push({ id, assistantId, title: `中文项目记录 ${index}`,
+      titleSource: 'manual', pinned: false, archivedAt: null, presetId: null,
       systemPrompt: '', params: {}, historyTurnLimit: 32, nextTurnNo: 4, version: 4,
       ...sharedTimes, lastActivityAt: time + index });
     for (let turnNo = 1; turnNo <= 3; turnNo++) {
@@ -319,14 +411,19 @@ async function desktopRoundTrip() {
 }
 
 try {
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
   const first = await service();
-  const conversation = await first.request('/conversations', 'POST', { title: '发布验收会话' });
+  const [firstModel, secondModel] = await addFixtureModels(first.request);
+  const defaultAssistant = (await first.request('/assistants')).items.find((item) => item.isDefault);
+  const activeAssistant = await setModel(first.request, defaultAssistant, firstModel);
+  const conversation = await createConversation(first.request, activeAssistant, '发布验收会话');
   await first.request(`/conversations/${conversation.id}/draft`, 'PUT', { expectedVersion: 0, body: '跨模式草稿' });
   const before = await first.request('/backup');
-  assert.equal(before.formatVersion, 2);
+  assert.equal(before.formatVersion, 3);
   assert.equal(before.workspace.drafts[0].body, '跨模式草稿');
-  await verifyCompletedRun(first);
-  tests.push('completed reasoning and answer agree across full snapshot, history and v2 backup');
+  await verifyCompletedRun(first, activeAssistant, secondModel);
+  tests.push('history keeps each actual model, and the assistant model updates all conversations');
   const conflict = startLauncher(serviceArgs(data));
   assert.equal(await conflict.exited, 1);
   assert.equal(await readFile(join(data, 'launcher.ini'), 'utf8').then((ini) => ini.includes('backend_port_mode=auto')), true);
@@ -354,4 +451,6 @@ try {
     desktop: !!options.desktop, performance, rollback }));
 } finally {
   for (const child of processes) child.kill();
+  upstream.closeAllConnections();
+  upstream.close();
 }

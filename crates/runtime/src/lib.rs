@@ -784,6 +784,59 @@ mod tests {
         runtime.shutdown().await;
     }
 
+    async fn install_chat_fixture(runtime: &Runtime) -> tokio::task::JoinHandle<()> {
+        use anychat_core::{ProviderService, WorkspaceService};
+        use axum::{routing::post, Json, Router};
+        use serde_json::{json, Value};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}/api", listener.local_addr().unwrap());
+        let upstream = tokio::spawn(async move {
+            let router = Router::new().route("/api/chat", post(|Json(body): Json<Value>| async move {
+                let prompt = body["messages"].as_array().unwrap().last().unwrap()["content"].clone();
+                let bytes = async_stream::stream! {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    yield Ok::<_, std::convert::Infallible>(json!({"message":{"thinking":"本地模拟思考。"}}).to_string() + "\n");
+                    yield Ok(json!({"message":{"content":prompt}}).to_string() + "\n");
+                    yield Ok(json!({"done":true,"done_reason":"stop"}).to_string() + "\n");
+                };
+                axum::body::Body::from_stream(bytes)
+            }));
+            axum::serve(listener, router).await.unwrap();
+        });
+        let service = &runtime.0.infrastructure;
+        let provider = service
+            .create_provider(
+                serde_json::from_value(json!({
+                    "name":"Fixture", "baseUrl":address, "protocol":"ollama_chat",
+                    "connectionKind":"local", "authKind":"none", "compatOptions":{}
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let model = service
+            .add_model(
+                provider.id,
+                provider.version,
+                "fixture:latest".into(),
+                "Fixture".into(),
+            )
+            .await
+            .unwrap();
+        service
+            .set_assistant_model(
+                runtime.workspace_info().id,
+                anychat_core::AssistantModelUpdate {
+                    model_id: Some(model.id),
+                    expected_model_revision: 1,
+                },
+            )
+            .await
+            .unwrap();
+        upstream
+    }
+
     #[tokio::test]
     async fn desktop_chat_api_persists_runs_and_streams_committed_events() {
         let temporary = tempfile::tempdir().unwrap();
@@ -791,6 +844,7 @@ mod tests {
             Runtime::start_desktop(RuntimePlan::desktop(temporary.path().join("workspace")))
                 .await
                 .unwrap();
+        let fixture = install_chat_fixture(&runtime).await;
         let origin = runtime.desktop_origin().unwrap();
         let ticket = runtime.issue_ticket(ApiEntry::Desktop, origin).unwrap();
         let bootstrap = raw_http(
@@ -841,7 +895,10 @@ mod tests {
         let conversation_response = raw_http(
             origin,
             "POST",
-            "/api/v1/conversations",
+            &format!(
+                "/api/v1/assistants/{}/conversations",
+                runtime.workspace_info().id
+            ),
             &[
                 ("Origin", origin),
                 ("Authorization", &authorization),
@@ -875,8 +932,10 @@ mod tests {
             "kind": "send",
             "clientRequestId": request_id,
             "expectedConversationVersion": 1,
-            "expectedProviderRevision": 0,
-            "expectedModelRouteRevision": 0,
+            "expectedAssistantId": runtime.workspace_info().id,
+            "expectedAssistantModelRevision": 2,
+            "expectedProviderRevision": 1,
+            "expectedModelRouteRevision": 1,
             "text": "验证任务流式提交"
         })
         .to_string();
@@ -941,6 +1000,7 @@ mod tests {
             serde_json::from_str(meta.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert!(meta_body["dataVersion"].as_u64().unwrap() >= 4);
         runtime.shutdown().await;
+        fixture.abort();
     }
 
     #[tokio::test]
@@ -1069,17 +1129,25 @@ mod tests {
         .await;
         let model = &options["models"][0];
         assert_eq!(model["chatMode"], "supported");
-        assert_eq!(model["id"], options["defaultModelId"]);
         assert!(model.get("baseUrl").is_none());
+        let assistant_id = runtime.workspace_info().id;
+        let assistant = request(
+            "PATCH",
+            format!("/api/v1/assistants/{assistant_id}/model"),
+            json!({"modelId":model["id"],"expectedModelRevision":1}),
+            "HTTP/1.1 200",
+        )
+        .await;
         let conversation = request(
             "POST",
-            "/api/v1/conversations".into(),
+            format!("/api/v1/assistants/{assistant_id}/conversations"),
             json!({}),
             "HTTP/1.1 201",
         )
         .await;
         let accepted = request("POST", format!("/api/v1/conversations/{}/runs", conversation["id"].as_str().unwrap()), json!({
             "kind":"send", "clientRequestId":uuid::Uuid::new_v4(), "expectedConversationVersion":conversation["version"],
+            "expectedAssistantId":assistant_id, "expectedAssistantModelRevision":assistant["modelRevision"],
             "modelId":model["id"], "expectedProviderRevision":model["providerRevision"],
             "expectedModelRouteRevision":model["modelRouteRevision"], "text":"你好上游"
         }), "HTTP/1.1 202").await;
@@ -1108,7 +1176,8 @@ mod tests {
             .clone();
         let regenerate = json!({
             "kind":"regenerate", "turnId": turn_id, "clientRequestId": uuid::Uuid::new_v4(),
-            "expectedConversationVersion":version, "modelId":model["id"],
+            "expectedConversationVersion":version, "expectedAssistantId":assistant_id,
+            "expectedAssistantModelRevision":assistant["modelRevision"], "modelId":model["id"],
             "expectedProviderRevision":model["providerRevision"], "expectedModelRouteRevision":model["modelRouteRevision"],
         });
         let second = request(
@@ -1161,6 +1230,7 @@ mod tests {
         }), "HTTP/1.1 200").await;
         let next = request("POST", runs_path, json!({
             "kind":"send", "clientRequestId":uuid::Uuid::new_v4(), "expectedConversationVersion":settings["version"],
+            "expectedAssistantId":assistant_id, "expectedAssistantModelRevision":assistant["modelRevision"],
             "modelId":model["id"], "expectedProviderRevision":model["providerRevision"],
             "expectedModelRouteRevision":model["modelRouteRevision"], "text":"继续"
         }), "HTTP/1.1 202").await;
@@ -1220,6 +1290,7 @@ mod tests {
         )
         .await
         .unwrap();
+        let fixture = install_chat_fixture(&runtime).await;
         let origin = runtime
             .frontend_origins()
             .iter()
@@ -1244,7 +1315,10 @@ mod tests {
         let conversation = raw_http(
             origin,
             "POST",
-            "/api/v1/conversations",
+            &format!(
+                "/api/v1/assistants/{}/conversations",
+                runtime.workspace_info().id
+            ),
             &[
                 ("Origin", origin),
                 ("Authorization", &authorization),
@@ -1262,8 +1336,10 @@ mod tests {
             "kind": "send",
             "clientRequestId": uuid::Uuid::new_v4(),
             "expectedConversationVersion": 1,
-            "expectedProviderRevision": 0,
-            "expectedModelRouteRevision": 0,
+            "expectedAssistantId": runtime.workspace_info().id,
+            "expectedAssistantModelRevision": 2,
+            "expectedProviderRevision": 1,
+            "expectedModelRouteRevision": 1,
             "text": "服务模式聊天验证"
         })
         .to_string();
@@ -1300,6 +1376,7 @@ mod tests {
         assert!(events.contains("event: terminal"));
         assert!(events.contains("服务模式聊天验证"));
         runtime.shutdown().await;
+        fixture.abort();
     }
 
     #[tokio::test]
@@ -1441,7 +1518,7 @@ mod tests {
             ("X-Workspace-Epoch", epoch),
         ];
         let backup = raw_http(origin, "GET", "/api/v1/backup", &headers, "").await;
-        assert!(backup.contains("attachment; filename=\"anychat-workspace-v2.json\""));
+        assert!(backup.contains("attachment; filename=\"anychat-workspace-v3.json\""));
         let preview = parse(
             &raw_http(
                 origin,
@@ -1463,6 +1540,10 @@ mod tests {
         .await;
         assert!(foreign.starts_with("HTTP/1.1 409") && foreign.contains("RESTORE_PREVIEW_CHANGED"));
 
+        let create_path = format!(
+            "/api/v1/assistants/{}/conversations",
+            runtime.workspace_info().id
+        );
         let authority = origin.strip_prefix("http://").unwrap();
         let mut stream = tokio::net::TcpStream::connect(authority).await.unwrap();
         stream.write_all(format!("GET /api/v1/workspace/events HTTP/1.1\r\nHost: {authority}\r\nAuthorization: {token}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
@@ -1478,7 +1559,7 @@ mod tests {
         .await
         .unwrap();
         let mut in_flight = tokio::net::TcpStream::connect(authority).await.unwrap();
-        in_flight.write_all(format!("POST /api/v1/conversations HTTP/1.1\r\nHost: {authority}\r\nOrigin: {origin}\r\nAuthorization: {token}\r\nX-Workspace-Epoch: {epoch}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        in_flight.write_all(format!("POST {create_path} HTTP/1.1\r\nHost: {authority}\r\nOrigin: {origin}\r\nAuthorization: {token}\r\nX-Workspace-Epoch: {epoch}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
         let mut continued = [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
         tokio::time::timeout(Duration::from_secs(3), in_flight.read_exact(&mut continued))
             .await
@@ -1517,11 +1598,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            raw_http(origin, "POST", "/api/v1/conversations", &headers, "{}")
-                .await
-                .starts_with("HTTP/1.1 401")
-        );
+        assert!(raw_http(origin, "POST", &create_path, &headers, "{}")
+            .await
+            .starts_with("HTTP/1.1 401"));
         assert!(bootstrap(pending_ticket).await.starts_with("HTTP/1.1 401"));
         let renewed =
             parse(&bootstrap(runtime.issue_ticket(ApiEntry::Desktop, origin).unwrap()).await);
@@ -1534,7 +1613,7 @@ mod tests {
             ("Authorization", renewed_token.as_str()),
             ("X-Workspace-Epoch", epoch),
         ];
-        let rejection = raw_http(origin, "POST", "/api/v1/conversations", &stale, "{}").await;
+        let rejection = raw_http(origin, "POST", &create_path, &stale, "{}").await;
         assert!(rejection.starts_with("HTTP/1.1 409") && rejection.contains("WORKSPACE_CHANGED"));
         runtime.shutdown().await;
     }

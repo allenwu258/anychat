@@ -272,9 +272,19 @@ impl RunService for Infrastructure {
             read.commit().await.map_err(run_storage_error)?;
             return self.get_run(run_id).await;
         }
+        if (!cfg!(test) && request.expected_assistant_id.is_none())
+            || request.expected_assistant_id.is_some()
+                != request.expected_assistant_model_revision.is_some()
+            || request
+                .expected_assistant_model_revision
+                .is_some_and(|revision| revision < 1)
+        {
+            return Err(RunError::InvalidRequest);
+        }
         let workspace = self.workspace_info().id;
         let conversation = conversation_context(&mut read, workspace, conversation_id).await?;
         let version = request.expected_conversation_version;
+        conversation.check_route(&request)?;
         if conversation.context.version != version {
             return Err(RunError::VersionConflict);
         }
@@ -290,17 +300,13 @@ impl RunService for Infrastructure {
             }
             (turn_id, turn_no, input, last_attempt + 1)
         };
-        if conversation.model_id.is_some()
-            && request
-                .model_id
-                .is_some_and(|id| Some(id) != conversation.model_id)
-        {
-            return Err(RunError::ProviderChanged);
+        if conversation.model_id.is_none() && request.expected_assistant_id.is_some() {
+            return Err(RunError::ModelUnavailable);
         }
         let prepared_call = prepare_run_call(
             &mut read,
             workspace,
-            request.model_id.or(conversation.model_id),
+            conversation.model_id,
             request.expected_provider_revision,
             request.expected_model_route_revision,
         )
@@ -354,6 +360,7 @@ impl RunService for Infrastructure {
         }
         let current =
             conversation_context(transaction.connection(), workspace, conversation_id).await?;
+        current.check_route(&request)?;
         if current.context.version != version {
             return Err(RunError::VersionConflict);
         }
@@ -1298,7 +1305,7 @@ pub(crate) async fn load_run_snapshot(
     run_id: Uuid,
     full: bool,
 ) -> Result<Option<RunSnapshot>, sqlx::Error> {
-    let row = sqlx::query("SELECT id, turn_id, conversation_id, attempt_no, state, dispatch_state, revision, body, error_code, created_at, started_at, finished_at, finish_reason, usage_json, json_extract(prepared_call_json, '$.modelName') AS model_name, CASE WHEN ? THEN reasoning ELSE json_remove(reasoning, '$.text') END AS display_reasoning FROM runs WHERE id = ?")
+    let row = sqlx::query("SELECT id, turn_id, conversation_id, attempt_no, state, dispatch_state, revision, body, error_code, created_at, started_at, finished_at, finish_reason, usage_json, json_extract(prepared_call_json, '$.modelName') AS model_name, json_extract(prepared_call_json, '$.providerName') AS provider_name, CASE WHEN ? THEN reasoning ELSE json_remove(reasoning, '$.text') END AS display_reasoning FROM runs WHERE id = ?")
         .bind(full)
         .bind(run_id.to_string())
         .fetch_optional(&mut *connection)
@@ -1341,6 +1348,7 @@ pub(crate) async fn load_run_snapshot(
         finish_reason: row.try_get(12)?,
         usage: read_run_usage(&row)?,
         model_name: row.try_get("model_name")?,
+        provider_name: row.try_get("provider_name")?,
         created_at: row.try_get(9)?,
         started_at: row.try_get(10)?,
         finished_at: row.try_get(11)?,
@@ -1368,6 +1376,27 @@ struct StoredConversationContext {
     next_turn_no: i64,
     title_source: String,
     model_id: Option<Uuid>,
+    assistant_id: Uuid,
+    assistant_model_revision: i64,
+}
+
+impl StoredConversationContext {
+    fn check_route(&self, request: &RunRequest) -> Result<(), RunError> {
+        if request
+            .expected_assistant_id
+            .is_some_and(|id| id != self.assistant_id)
+        {
+            return Err(RunError::ConversationMoved);
+        }
+        if request
+            .expected_assistant_model_revision
+            .is_some_and(|revision| revision != self.assistant_model_revision)
+            || request.model_id.is_some_and(|id| Some(id) != self.model_id)
+        {
+            return Err(RunError::AssistantModelChanged);
+        }
+        Ok(())
+    }
 }
 
 async fn conversation_context(
@@ -1375,13 +1404,16 @@ async fn conversation_context(
     workspace: Uuid,
     id: Uuid,
 ) -> Result<StoredConversationContext, RunError> {
-    let row = sqlx::query("SELECT version, next_turn_no, title_source, system_prompt, params_json, history_turn_limit, model_id FROM conversations WHERE id = ? AND workspace_id = ? AND archived_at IS NULL")
+    let row = sqlx::query("SELECT c.version, c.next_turn_no, c.title_source, c.system_prompt, c.params_json, c.history_turn_limit, c.assistant_id, a.model_id, a.model_revision FROM conversations c JOIN assistants a ON a.workspace_id = c.workspace_id AND a.id = c.assistant_id WHERE c.id = ? AND c.workspace_id = ? AND c.archived_at IS NULL")
         .bind(id.to_string()).bind(workspace.to_string()).fetch_optional(connection)
         .await.map_err(run_storage_error)?.ok_or(RunError::NotFound)?;
     Ok(StoredConversationContext {
         next_turn_no: row.try_get("next_turn_no").map_err(run_storage_error)?,
         title_source: row.try_get("title_source").map_err(run_storage_error)?,
         model_id: read_optional_id(&row, "model_id")?,
+        assistant_id: Uuid::parse_str(row.try_get("assistant_id").map_err(run_storage_error)?)
+            .map_err(run_storage_error)?,
+        assistant_model_revision: row.try_get("model_revision").map_err(run_storage_error)?,
         context: ConversationContext {
             id,
             version: row.try_get("version").map_err(run_storage_error)?,
@@ -1492,6 +1524,13 @@ fn request_digest(request: &RunRequest) -> String {
         input.push('\0');
         input.push_str(&turn_id.to_string());
     }
+    if let (Some(assistant), Some(revision)) = (
+        request.expected_assistant_id,
+        request.expected_assistant_model_revision,
+    ) {
+        use std::fmt::Write;
+        write!(input, "\0assistant-v1:{assistant}:{revision}").expect("write to string");
+    }
     let digest = Sha256::digest(input);
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -1536,6 +1575,8 @@ mod tests {
             kind: "send".into(),
             client_request_id,
             expected_conversation_version: 1,
+            expected_assistant_id: None,
+            expected_assistant_model_revision: None,
             expected_provider_revision: None,
             expected_model_route_revision: None,
             model_id: None,
@@ -1564,7 +1605,7 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let service = Infrastructure::open(temporary.path()).await.unwrap();
         let conversation = service
-            .create_conversation_in(Default::default())
+            .create_conversation_in(service.workspace_info().id, Default::default())
             .await
             .unwrap();
         let turn_id = Uuid::new_v4();
@@ -1698,7 +1739,7 @@ mod tests {
             .await
             .unwrap();
         let conversation = service
-            .create_conversation_in(Default::default())
+            .create_conversation_in(service.workspace_info().id, Default::default())
             .await
             .unwrap();
         let request = request(Uuid::new_v4(), "解释本地优先架构");
@@ -1790,7 +1831,7 @@ mod tests {
             .await
             .unwrap();
         let conversation = service
-            .create_conversation_in(Default::default())
+            .create_conversation_in(service.workspace_info().id, Default::default())
             .await
             .unwrap();
         let accepted = service
@@ -1857,7 +1898,7 @@ mod tests {
             .await
             .unwrap();
         let conversation = service
-            .create_conversation_in(Default::default())
+            .create_conversation_in(service.workspace_info().id, Default::default())
             .await
             .unwrap();
         let provider = service
@@ -1924,7 +1965,7 @@ mod tests {
         let workspace = temporary.path().join("workspace");
         let service = Infrastructure::open(&workspace).await.unwrap();
         let conversation = service
-            .create_conversation_in(Default::default())
+            .create_conversation_in(service.workspace_info().id, Default::default())
             .await
             .unwrap();
         let run_id = Uuid::new_v4();

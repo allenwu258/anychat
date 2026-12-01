@@ -179,12 +179,6 @@ impl ProviderService for Infrastructure {
             .execute(transaction.connection())
             .await
             .map_err(provider_storage)?;
-        sqlx::query("UPDATE settings SET default_model_id = NULL, version = version + 1, updated_at = ? WHERE default_model_id IN (SELECT id FROM models WHERE provider_id = ?)")
-            .bind(now)
-            .bind(id.to_string())
-            .execute(transaction.connection())
-            .await
-            .map_err(provider_storage)?;
         queue_provider_credentials(transaction.connection(), id, now).await?;
         bump_workspace_data_version(transaction.connection()).await?;
         transaction.commit().await.map_err(provider_storage)?;
@@ -363,7 +357,7 @@ impl ProviderService for Infrastructure {
 
     async fn provider_settings(&self) -> Result<ProviderSettings, ProviderError> {
         let row = sqlx::query(
-            "SELECT remote_enabled, default_model_id FROM settings WHERE workspace_id = ?",
+            "SELECT s.remote_enabled, a.model_id FROM settings s JOIN assistants a ON a.workspace_id = s.workspace_id AND a.is_default = 1 WHERE s.workspace_id = ?",
         )
         .bind(self.workspace_info().id.to_string())
         .fetch_one(&self.pool)
@@ -378,7 +372,7 @@ impl ProviderService for Infrastructure {
 
     async fn default_model_id(&self) -> Result<Option<Uuid>, ProviderError> {
         let value = sqlx::query_scalar::<_, Option<String>>(
-            "SELECT default_model_id FROM settings WHERE workspace_id = ?",
+            "SELECT model_id FROM assistants WHERE workspace_id = ? AND is_default = 1",
         )
         .bind(self.workspace_info().id.to_string())
         .fetch_one(&self.pool)
@@ -388,28 +382,29 @@ impl ProviderService for Infrastructure {
     }
 
     async fn set_default_model(&self, model_id: Option<Uuid>) -> Result<(), ProviderError> {
-        let mut transaction = self.begin_write().await.map_err(provider_storage)?;
-        if let Some(model_id) = model_id {
-            let valid = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM models m JOIN providers p ON p.id = m.provider_id WHERE m.id = ? AND m.workspace_id = ? AND m.enabled = 1 AND m.archived_at IS NULL AND m.routing_state = 'ready' AND m.chat_mode IN ('supported', 'manual_unverified') AND p.enabled = 1 AND p.archived_at IS NULL")
-                .bind(model_id.to_string())
-                .bind(self.workspace_info().id.to_string())
-                .fetch_one(transaction.connection())
-                .await
-                .map_err(provider_storage)?;
-            if valid == 0 {
-                return Err(ProviderError::NotFound);
-            }
-        }
-        let now = unix_time_millis().map_err(|error| ProviderError::Storage(error.to_string()))?;
-        sqlx::query("UPDATE settings SET default_model_id = ?, version = version + 1, updated_at = ? WHERE workspace_id = ?")
-            .bind(model_id.map(|id| id.to_string()))
-            .bind(now)
-            .bind(self.workspace_info().id.to_string())
-            .execute(transaction.connection())
+        let workspace = self.workspace_info().id;
+        let mut read = self.pool.acquire().await.map_err(provider_storage)?;
+        let id = crate::assistants::default_assistant_id(&mut read, workspace)
             .await
             .map_err(provider_storage)?;
-        bump_workspace_data_version(transaction.connection()).await?;
-        transaction.commit().await.map_err(provider_storage)
+        let assistant = crate::assistants::load_assistant(&mut read, workspace, id)
+            .await
+            .map_err(provider_storage)?;
+        drop(read);
+        self.change_assistant_model(
+            id,
+            anychat_core::AssistantModelUpdate {
+                expected_model_revision: assistant.summary.model_revision,
+                model_id,
+            },
+        )
+        .await
+        .map_err(|error| match error {
+            anychat_core::WorkspaceError::VersionConflict => ProviderError::VersionConflict,
+            anychat_core::WorkspaceError::ModelUnavailable => ProviderError::NotFound,
+            other => provider_storage(other),
+        })?;
+        Ok(())
     }
 
     async fn list_models(&self, provider_id: Uuid) -> Result<Vec<ModelRecord>, ProviderError> {
@@ -496,22 +491,6 @@ impl ProviderService for Infrastructure {
         if stored == 0 {
             return Err(ProviderError::VersionConflict);
         }
-        let has_default = sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM settings WHERE workspace_id = ? AND default_model_id IS NOT NULL",
-        )
-        .bind(self.workspace_info().id.to_string())
-        .fetch_one(transaction.connection())
-        .await
-        .map_err(provider_storage)?;
-        if has_default == 0 {
-            sqlx::query("UPDATE settings SET default_model_id = ?, version = version + 1, updated_at = ? WHERE workspace_id = ?")
-                .bind(id.to_string())
-                .bind(now)
-                .bind(self.workspace_info().id.to_string())
-                .execute(transaction.connection())
-                .await
-                .map_err(provider_storage)?;
-        }
         bump_workspace_data_version(transaction.connection()).await?;
         transaction.commit().await.map_err(provider_storage)?;
         self.load_model(id).await
@@ -554,14 +533,6 @@ impl ProviderService for Infrastructure {
         if result.rows_affected() == 0 {
             return Err(ProviderError::VersionConflict);
         }
-        if !enabled {
-            sqlx::query("UPDATE settings SET default_model_id = NULL, version = version + 1, updated_at = ? WHERE default_model_id = ?")
-                .bind(now)
-                .bind(model_id.to_string())
-                .execute(transaction.connection())
-                .await
-                .map_err(provider_storage)?;
-        }
         bump_workspace_data_version(transaction.connection()).await?;
         transaction.commit().await.map_err(provider_storage)?;
         if route_changed {
@@ -592,12 +563,6 @@ impl ProviderService for Infrastructure {
         if result.rows_affected() == 0 {
             return Err(ProviderError::VersionConflict);
         }
-        sqlx::query("UPDATE settings SET default_model_id = NULL, version = version + 1, updated_at = ? WHERE default_model_id = ?")
-            .bind(now)
-            .bind(model_id.to_string())
-            .execute(transaction.connection())
-            .await
-            .map_err(provider_storage)?;
         bump_workspace_data_version(transaction.connection()).await?;
         transaction.commit().await.map_err(provider_storage)?;
         self.cancel_model_runs(model_id).await;
@@ -1900,7 +1865,7 @@ mod tests {
             .unwrap();
         assert_eq!(model.source, "manual");
         assert_eq!(model.chat_mode, "manual_unverified");
-        assert_eq!(service.default_model_id().await.unwrap(), Some(model.id));
+        assert_eq!(service.default_model_id().await.unwrap(), None);
 
         let stale_write = ollama_write("旧版本");
         assert!(matches!(

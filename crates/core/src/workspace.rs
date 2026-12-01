@@ -2,63 +2,56 @@ use crate::{chat::nullable_id, ConversationSummary, ConversationTurn};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct Folder {
+pub struct AssistantSummary {
     pub id: Uuid,
-    pub parent_id: Option<Uuid>,
     pub name: String,
+    pub model_id: Option<Uuid>,
+    pub model_revision: i64,
     pub version: i64,
-    pub created_at: i64,
-    pub updated_at: i64,
+    pub is_default: bool,
+    pub legacy_path: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FolderDetails {
-    pub folder: Folder,
-    pub breadcrumbs: Vec<Folder>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FolderDeletePreview {
-    pub folder_id: Uuid,
-    pub version: i64,
-    pub parent_id: Option<Uuid>,
-    pub child_folder_count: usize,
-    pub conversation_count: usize,
-    pub confirmation_token: String,
+pub struct Assistant {
+    #[serde(flatten)]
+    pub summary: AssistantSummary,
+    pub system_prompt: String,
+    pub params: crate::GenerationParams,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct FolderWrite {
+pub struct AssistantCreate {
     pub name: String,
-    pub parent_id: Option<Uuid>,
+    pub system_prompt: Option<String>,
+    #[serde(default, deserialize_with = "nullable_id")]
+    pub model_id: Option<Option<Uuid>>,
+    pub preset_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct FolderUpdate {
+pub struct AssistantUpdate {
     pub expected_version: i64,
     pub name: Option<String>,
-    #[serde(default, deserialize_with = "nullable_id")]
-    pub parent_id: Option<Option<Uuid>>,
+    pub system_prompt: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct FolderDeleteRequest {
-    pub expected_version: i64,
-    pub confirmation_token: String,
+pub struct AssistantModelUpdate {
+    pub expected_model_revision: i64,
+    pub model_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConversationListQuery {
-    pub scope: Option<String>,
-    pub folder_id: Option<Uuid>,
+    pub assistant_id: Option<Uuid>,
     pub archived: Option<bool>,
     pub cursor: Option<String>,
     pub limit: Option<usize>,
@@ -74,14 +67,6 @@ pub struct Page<T = ConversationSummary> {
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PageQuery {
-    pub cursor: Option<String>,
-    pub limit: Option<usize>,
-}
-
-#[derive(Debug, Deserialize, Default)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct FolderListQuery {
-    pub parent_id: Option<Uuid>,
     pub cursor: Option<String>,
     pub limit: Option<usize>,
 }
@@ -106,7 +91,5 @@ pub struct TurnPage {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConversationCreate {
     pub title: Option<String>,
-    pub folder_id: Option<Uuid>,
-    #[serde(default, deserialize_with = "nullable_id")]
-    pub model_id: Option<Option<Uuid>>,
+    pub client_request_id: Option<Uuid>,
 }

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncRead;
 use uuid::Uuid;
 
-pub const BACKUP_FORMAT_VERSION: u32 = 2;
+pub const BACKUP_FORMAT_VERSION: u32 = 3;
 pub const BACKUP_MAX_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
@@ -15,7 +15,9 @@ pub struct BackupCounts {
     pub providers: u64,
     pub models: u64,
     pub assistant_presets: u64,
-    pub folders: u64,
+    pub assistants: u64,
+    pub migrated_folders: u64,
+    pub migrated_root_conversations: u64,
     pub conversations: u64,
     pub drafts: u64,
     pub turns: u64,
@@ -56,7 +58,7 @@ pub struct RestoreResult {
 
 #[derive(Debug, thiserror::Error)]
 pub enum BackupError {
-    #[error("the backup exceeds the v1 byte limit")]
+    #[error("the backup exceeds the byte limit")]
     TooLarge,
     #[error("invalid backup: {0}")]
     Invalid(String),

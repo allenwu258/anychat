@@ -7,7 +7,7 @@ const kib = 1024;
 const reasoningCap = 512 * kib;
 
 export async function measureRendering(fixture) {
-  const conversation = await fixture.request('/conversations', 'POST', {});
+  const conversation = await fixture.createConversation();
   const { page, context } = await openChat(fixture, conversation, (page) => page.addInitScript(installMeasurements));
   try {
     const latencyPrompt = '测量长正文流式呈现';
@@ -194,7 +194,8 @@ export async function measureHistory(fixture) {
   const now = Date.now();
   const id = randomUUID();
   workspace.conversations.push({
-    id, folderId: null, title: '百轮渲染采样', titleSource: 'manual', pinned: false, archivedAt: null, modelId: null,
+    id, assistantId: workspace.assistants.find((item) => item.isDefault).id,
+    title: '百轮渲染采样', titleSource: 'manual', pinned: false, archivedAt: null,
     presetId: null, systemPrompt: '', params: {}, historyTurnLimit: 32, nextTurnNo: 101, version: 101,
     createdAt: now, updatedAt: now, lastActivityAt: now,
   });

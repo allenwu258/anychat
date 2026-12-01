@@ -3,7 +3,7 @@ import { openChat } from './browserFixture.mjs';
 import { startRun } from './stream.browser.mjs';
 
 export async function verifyBlockFallback(fixture) {
-  const conversation = await fixture.request('/conversations', 'POST', {});
+  const conversation = await fixture.createConversation();
   const prompt = '验证富内容故障降级';
   const { page, context } = await openChat(fixture, conversation, (page) => page.addInitScript(() => {
     if (window !== window.top) return;

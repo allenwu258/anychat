@@ -15,7 +15,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
 
 use crate::{
-    workspace::{page_limit, require_folder, storage},
+    assistants::load_assistant,
+    workspace::{page_limit, storage},
     Infrastructure,
 };
 
@@ -110,6 +111,7 @@ type MatchRow = (
     String,
     Option<String>,
     Option<String>,
+    String,
 );
 
 struct SearchConnection {
@@ -134,24 +136,11 @@ impl SearchService for Infrastructure {
             return Err(WorkspaceError::InvalidInput);
         }
         let normalized = normalize_search(text);
-        let scope = query
-            .scope
-            .as_deref()
-            .unwrap_or(if query.folder_id.is_some() {
-                "folder"
-            } else {
-                "all"
-            });
-        let recursive = query.recursive.unwrap_or(false);
         let archived = query.archived.unwrap_or(false);
-        match (scope, query.folder_id, recursive) {
-            ("root" | "all", None, false) | ("folder", Some(_), _) => {}
-            _ => return Err(WorkspaceError::InvalidInput),
-        }
         let limit = page_limit(query.limit)?;
         let scope_key = format!(
-            "search:{scope}:{:?}:{recursive}:{archived}:{:x}",
-            query.folder_id,
+            "search:{:?}:{archived}:{:x}",
+            query.assistant_id,
             Sha256::digest(&normalized)
         );
         let boundary: Option<(i64, i64)> = self.read_cursor(&scope_key, query.cursor.as_deref())?;
@@ -168,20 +157,16 @@ impl SearchService for Infrastructure {
             .map_err(storage)?
             .set_progress_handler(1024, move || active.load(Ordering::Relaxed));
         let mut read = search.connection.begin().await.map_err(storage)?;
-        require_folder(&mut read, workspace, query.folder_id).await?;
-        let mut statement = QueryBuilder::<Sqlite>::new("");
-        if let Some(folder) = query.folder_id.filter(|_| recursive) {
-            statement.push("WITH RECURSIVE descendants(id) AS (SELECT ").push_bind(folder.to_string())
-                .push(" UNION SELECT f.id FROM folders f JOIN descendants d ON d.id = f.parent_id WHERE f.workspace_id = ")
-                .push_bind(workspace.to_string()).push(") ");
+        if let Some(id) = query.assistant_id {
+            load_assistant(&mut read, workspace, id).await?;
         }
-        statement.push(
-            "SELECT d.id,d.activity_at,d.kind,d.conversation_id,c.title,d.turn_id,d.run_id FROM ",
+        let mut statement = QueryBuilder::<Sqlite>::new(
+            "SELECT d.id,d.activity_at,d.kind,d.conversation_id,c.title,d.turn_id,d.run_id,c.assistant_id FROM ",
         );
         let use_fts = normalized.chars().count() >= 3;
         if use_fts {
             statement.push("search_fts JOIN search_documents d ON d.id = search_fts.rowid ");
-        } else if scope == "all" {
+        } else if query.assistant_id.is_none() {
             // Scan the ordered index for short global queries so frequent terms
             // stop at the page limit instead of sorting every matching document.
             statement.push("search_documents d INDEXED BY search_activity_idx CROSS ");
@@ -193,19 +178,10 @@ impl SearchService for Infrastructure {
             .push_bind(workspace.to_string())
             .push(" AND (c.archived_at IS NOT NULL) = ")
             .push_bind(archived);
-        match (scope, query.folder_id, recursive) {
-            ("root", _, _) => {
-                statement.push(" AND c.folder_id IS NULL");
-            }
-            ("folder", _, true) => {
-                statement.push(" AND c.folder_id IN (SELECT id FROM descendants)");
-            }
-            ("folder", Some(folder), false) => {
-                statement
-                    .push(" AND c.folder_id = ")
-                    .push_bind(folder.to_string());
-            }
-            _ => {}
+        if let Some(id) = query.assistant_id {
+            statement
+                .push(" AND c.assistant_id = ")
+                .push_bind(id.to_string());
         }
         if use_fts {
             statement
@@ -240,7 +216,7 @@ impl SearchService for Infrastructure {
             None
         };
         let mut items = Vec::with_capacity(rows.len());
-        for (_, _, kind, conversation, title, turn, run) in rows {
+        for (_, _, kind, conversation, title, turn, run, assistant) in rows {
             let original = match (turn.as_deref(), run.as_deref()) {
                 (_, Some(id)) => sqlx::query_scalar("SELECT body FROM runs WHERE id = ?")
                     .bind(id)
@@ -259,6 +235,7 @@ impl SearchService for Infrastructure {
                 kind,
                 conversation_title: title,
                 conversation_id: Uuid::parse_str(&conversation).map_err(storage)?,
+                assistant_id: Uuid::parse_str(&assistant).map_err(storage)?,
                 turn_id: optional_uuid(turn)?,
                 run_id: optional_uuid(run)?,
                 snippet,
@@ -469,15 +446,13 @@ fn literal_markdown(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anychat_core::{ConversationCreate, FolderWrite, WorkspaceService};
+    use anychat_core::{AssistantCreate, ConversationCreate, WorkspaceService};
     use futures_util::TryStreamExt;
 
     fn query(text: &str) -> SearchQuery {
         SearchQuery {
             q: text.into(),
-            scope: None,
-            folder_id: None,
-            recursive: None,
+            assistant_id: None,
             archived: None,
             cursor: None,
             limit: None,
@@ -504,26 +479,24 @@ mod tests {
     async fn search_rebuilds_legacy_sources_and_export_keeps_selected_answers() {
         let temporary = tempfile::tempdir().unwrap();
         let service = Infrastructure::open(temporary.path()).await.unwrap();
-        let parent = service
-            .create_folder(FolderWrite {
+        let assistant = service
+            .create_assistant(AssistantCreate {
                 name: "项目".into(),
-                parent_id: None,
-            })
-            .await
-            .unwrap();
-        let child = service
-            .create_folder(FolderWrite {
-                name: "子目录".into(),
-                parent_id: Some(parent.id),
-            })
-            .await
-            .unwrap();
-        let conversation = service
-            .create_conversation_in(ConversationCreate {
-                title: Some("中文报告 Café".into()),
-                folder_id: Some(child.id),
                 model_id: None,
+                system_prompt: None,
+                preset_id: None,
             })
+            .await
+            .unwrap()
+            .summary;
+        let conversation = service
+            .create_conversation_in(
+                assistant.id,
+                ConversationCreate {
+                    title: Some("中文报告 Café".into()),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap();
         let conversation_id = conversation.id.to_string();
@@ -571,20 +544,23 @@ mod tests {
             service.search(query("\"字词\"")).await.unwrap().items.len(),
             2
         );
-        let search_in_parent = |recursive| SearchQuery {
-            scope: Some("folder".into()),
-            folder_id: Some(parent.id),
-            recursive: Some(recursive),
+        let search_in_assistant = |id| SearchQuery {
+            assistant_id: Some(id),
             ..query("中断")
         };
         assert!(service
-            .search(search_in_parent(false))
+            .search(search_in_assistant(service.workspace_info().id))
             .await
             .unwrap()
             .items
             .is_empty());
         assert_eq!(
-            service.search(search_in_parent(true)).await.unwrap().items[0].run_id,
+            service
+                .search(search_in_assistant(assistant.id))
+                .await
+                .unwrap()
+                .items[0]
+                .run_id,
             Some(partial)
         );
         let first_page = service

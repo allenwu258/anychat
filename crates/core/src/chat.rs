@@ -53,13 +53,10 @@ pub struct PresetUpdate {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConversationRouteUpdate {
     pub expected_version: i64,
-    #[serde(default, deserialize_with = "nullable_id")]
-    pub model_id: Option<Option<Uuid>>,
-    #[serde(default, deserialize_with = "nullable_id")]
-    pub preset_id: Option<Option<Uuid>>,
     pub title: Option<String>,
     #[serde(default, deserialize_with = "nullable_id")]
-    pub folder_id: Option<Option<Uuid>>,
+    pub assistant_id: Option<Option<Uuid>>,
+    pub expected_assistant_version: Option<i64>,
     pub pinned: Option<bool>,
     pub archived: Option<bool>,
     pub system_prompt: Option<String>,

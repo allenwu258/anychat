@@ -7,15 +7,15 @@ use anychat_core::{
     SelectedAnswer,
 };
 use anychat_core::{
+    Assistant, AssistantCreate, AssistantModelUpdate, AssistantSummary, AssistantUpdate,
+    ConversationCreate, ConversationListQuery, ConversationSummary, Page, PageQuery, TurnListQuery,
+    TurnPage, WorkspaceError, WorkspaceService,
+};
+use anychat_core::{
     AssistantPreset, ChatPreferences, ChatPreferencesUpdate, ConversationRoute,
     ConversationRouteUpdate, Draft, DraftUpdate, PresetUpdate,
 };
 use anychat_core::{BackupService, SearchHit, SearchQuery, SearchService};
-use anychat_core::{
-    ConversationCreate, ConversationListQuery, ConversationSummary, Folder, FolderDeletePreview,
-    FolderDeleteRequest, FolderDetails, FolderListQuery, FolderUpdate, FolderWrite, Page,
-    PageQuery, TurnListQuery, TurnPage, WorkspaceError, WorkspaceService,
-};
 use async_stream::stream;
 use axum::{
     extract::{Extension, Path, Query, Request, State},
@@ -175,27 +175,32 @@ impl ApiError {
             WorkspaceError::NotFound => (
                 StatusCode::NOT_FOUND,
                 "NOT_FOUND",
-                "找不到指定的目录、对话或轮次。",
+                "找不到指定的助手、对话或轮次。",
             ),
             WorkspaceError::VersionConflict => (
                 StatusCode::CONFLICT,
                 "VERSION_CONFLICT",
                 "内容已更新，请刷新后重试。",
             ),
-            WorkspaceError::NameConflict => (
+            WorkspaceError::DefaultAssistant => (
                 StatusCode::CONFLICT,
-                "FOLDER_NAME_CONFLICT",
-                "目标目录下已有同名文件夹。",
+                "DEFAULT_ASSISTANT",
+                "默认助手不能删除。",
             ),
-            WorkspaceError::FolderCycle => (
+            WorkspaceError::AssistantInUse => (
                 StatusCode::CONFLICT,
-                "FOLDER_CYCLE",
-                "不能将文件夹移入自身或其子目录。",
+                "ASSISTANT_IN_USE",
+                "请先移走助手下的所有会话，包括已归档会话。",
             ),
-            WorkspaceError::ConfirmationInvalid => (
+            WorkspaceError::ModelUnavailable => (
                 StatusCode::CONFLICT,
-                "FOLDER_PREVIEW_CHANGED",
-                "删除预览已失效，请重新确认。",
+                "MODEL_UNAVAILABLE",
+                "请选择可用的聊天模型。",
+            ),
+            WorkspaceError::IdempotencyConflict => (
+                StatusCode::CONFLICT,
+                "IDEMPOTENCY_CONFLICT",
+                "创建请求已用于其他会话。",
             ),
             WorkspaceError::RunActive => {
                 (StatusCode::CONFLICT, "RUN_ACTIVE", "请先停止当前生成任务。")
@@ -208,7 +213,7 @@ impl ApiError {
             WorkspaceError::InvalidInput => (
                 StatusCode::BAD_REQUEST,
                 "INVALID_REQUEST",
-                "目录、对话或分页参数无效。",
+                "助手、对话或分页参数无效。",
             ),
             WorkspaceError::Storage(_) => (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -315,6 +320,16 @@ impl ApiError {
                 StatusCode::CONFLICT,
                 "PROVIDER_CHANGED",
                 "Provider settings changed. Refresh the model selection and retry.",
+            ),
+            RunError::AssistantModelChanged => Self::new(
+                StatusCode::CONFLICT,
+                "ASSISTANT_MODEL_CHANGED",
+                "助手模型已更新，请确认新模型后发送。",
+            ),
+            RunError::ConversationMoved => Self::new(
+                StatusCode::CONFLICT,
+                "CONVERSATION_MOVED",
+                "会话已移动，请确认当前助手后发送。",
             ),
             RunError::TurnFrozen => Self::new(
                 StatusCode::CONFLICT,
@@ -464,19 +479,29 @@ pub fn routes(context: ApiContext) -> Router {
             "/api/v1/conversations/{conversation_id}/export",
             get(export_conversation),
         )
-        .route("/api/v1/folders", get(list_folders).post(create_folder))
         .route(
-            "/api/v1/folders/{id}",
-            get(get_folder).patch(update_folder).delete(delete_folder),
+            "/api/v1/assistants",
+            get(list_assistants).post(create_assistant),
         )
         .route(
-            "/api/v1/folders/{id}/delete-preview",
-            get(folder_delete_preview),
+            "/api/v1/assistants/{id}",
+            get(get_assistant)
+                .patch(update_assistant)
+                .delete(delete_assistant),
         )
         .route(
-            "/api/v1/conversations",
-            get(list_conversations).post(create_conversation),
+            "/api/v1/assistants/{id}/summary",
+            get(get_assistant_summary),
         )
+        .route(
+            "/api/v1/assistants/{id}/model",
+            axum::routing::patch(set_assistant_model),
+        )
+        .route(
+            "/api/v1/assistants/{id}/conversations",
+            get(list_assistant_conversations).post(create_conversation),
+        )
+        .route("/api/v1/conversations", get(list_conversations))
         .route(
             "/api/v1/conversations/{conversation_id}",
             get(get_conversation)
@@ -987,21 +1012,26 @@ async fn list_conversations(
         .map_err(ApiError::from_workspace)
 }
 
+async fn list_assistant_conversations(
+    State(context): State<ApiContext>,
+    Path(id): Path<Uuid>,
+    Query(mut query): Query<ConversationListQuery>,
+) -> Result<Json<Page>, ApiError> {
+    query.assistant_id = Some(id);
+    workspace(&context)?
+        .list_conversations_page(query)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_workspace)
+}
+
 async fn create_conversation(
     State(context): State<ApiContext>,
-    Extension(claims): Extension<SessionClaims>,
-    request: Option<Json<ConversationCreate>>,
-) -> Result<(StatusCode, Json<anychat_core::ConversationSummary>), ApiError> {
-    let Json(request) = request.unwrap_or_default();
-    if claims.scope == AccessScope::LanChat && request.title.is_some() {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "SCOPE_FORBIDDEN",
-            "Only the folder and model can be specified on creation.",
-        ));
-    }
+    Path(id): Path<Uuid>,
+    Json(request): Json<ConversationCreate>,
+) -> Result<(StatusCode, Json<ConversationSummary>), ApiError> {
     workspace(&context)?
-        .create_conversation_in(request)
+        .create_conversation_in(id, request)
         .await
         .map(|conversation| (StatusCode::CREATED, Json(conversation)))
         .map_err(ApiError::from_workspace)
@@ -1102,72 +1132,92 @@ async fn delete_conversation(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn list_folders(
+async fn list_assistants(
     State(context): State<ApiContext>,
-    Query(query): Query<FolderListQuery>,
-) -> Result<Json<Page<Folder>>, ApiError> {
+    Query(query): Query<PageQuery>,
+) -> Result<Json<Page<AssistantSummary>>, ApiError> {
     workspace(&context)?
-        .list_folders(query)
+        .list_assistants(query)
         .await
         .map(Json)
         .map_err(ApiError::from_workspace)
 }
 
-async fn get_folder(
+async fn get_assistant(
     State(context): State<ApiContext>,
     Path(id): Path<Uuid>,
-) -> Result<Json<FolderDetails>, ApiError> {
+) -> Result<Json<Assistant>, ApiError> {
     workspace(&context)?
-        .get_folder(id)
+        .get_assistant(id)
         .await
         .map(Json)
         .map_err(ApiError::from_workspace)
 }
 
-async fn create_folder(
+async fn get_assistant_summary(
     State(context): State<ApiContext>,
-    Json(input): Json<FolderWrite>,
-) -> Result<(StatusCode, Json<Folder>), ApiError> {
+    Path(id): Path<Uuid>,
+) -> Result<Json<AssistantSummary>, ApiError> {
     workspace(&context)?
-        .create_folder(input)
+        .get_assistant(id)
         .await
-        .map(|folder| (StatusCode::CREATED, Json(folder)))
+        .map(|assistant| Json(assistant.summary))
         .map_err(ApiError::from_workspace)
 }
 
-async fn update_folder(
+async fn create_assistant(
+    State(context): State<ApiContext>,
+    Json(input): Json<AssistantCreate>,
+) -> Result<(StatusCode, Json<Assistant>), ApiError> {
+    workspace(&context)?
+        .create_assistant(input)
+        .await
+        .map(|assistant| (StatusCode::CREATED, Json(assistant)))
+        .map_err(ApiError::from_workspace)
+}
+
+async fn update_assistant(
     State(context): State<ApiContext>,
     Path(id): Path<Uuid>,
-    Json(input): Json<FolderUpdate>,
-) -> Result<Json<Folder>, ApiError> {
+    Json(input): Json<AssistantUpdate>,
+) -> Result<Json<Assistant>, ApiError> {
     workspace(&context)?
-        .update_folder(id, input)
+        .update_assistant(id, input)
         .await
         .map(Json)
         .map_err(ApiError::from_workspace)
 }
 
-async fn folder_delete_preview(
+async fn set_assistant_model(
     State(context): State<ApiContext>,
+    Extension(claims): Extension<SessionClaims>,
     Path(id): Path<Uuid>,
-) -> Result<Json<FolderDeletePreview>, ApiError> {
+    Json(input): Json<AssistantModelUpdate>,
+) -> Result<Json<AssistantSummary>, ApiError> {
+    if claims.scope == AccessScope::LanChat && input.model_id.is_none() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "SCOPE_FORBIDDEN",
+            "清空助手模型需要本机管理权限。",
+        ));
+    }
     workspace(&context)?
-        .folder_delete_preview(id)
+        .set_assistant_model(id, input)
         .await
         .map(Json)
         .map_err(ApiError::from_workspace)
 }
 
-async fn delete_folder(
+async fn delete_assistant(
     State(context): State<ApiContext>,
     Path(id): Path<Uuid>,
-    Json(input): Json<FolderDeleteRequest>,
+    Query(query): Query<ExpectedVersionRequest>,
 ) -> Result<StatusCode, ApiError> {
     workspace(&context)?
-        .delete_folder(id, input)
+        .delete_assistant(id, query.expected_version)
         .await
-        .map_err(ApiError::from_workspace)?;
-    Ok(StatusCode::NO_CONTENT)
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(ApiError::from_workspace)
 }
 
 async fn get_draft(
@@ -1245,8 +1295,8 @@ async fn set_conversation_route(
     Json(update): Json<ConversationRouteUpdate>,
 ) -> Result<Json<ConversationRoute>, ApiError> {
     if claims.scope == AccessScope::LanChat
-        && (update.preset_id.is_some()
-            || update.folder_id.is_some()
+        && (update.assistant_id.is_some()
+            || update.expected_assistant_version.is_some()
             || update.pinned.is_some()
             || update.archived.is_some()
             || update.system_prompt.is_some()
@@ -1256,7 +1306,7 @@ async fn set_conversation_route(
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "SCOPE_FORBIDDEN",
-            "Only the conversation title and model can be changed over LAN.",
+            "局域网会话更新仅支持修改标题。",
         ));
     }
     run_service(&context)?
@@ -1814,16 +1864,13 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
 }
 
 fn lan_route_allowed(method: &Method, path: &str) -> bool {
-    if *method == Method::POST && path == "/api/v1/conversations" {
-        return true;
-    }
     if *method == Method::GET
         && matches!(
             path,
             "/api/v1/meta"
                 | "/api/v1/chat-options"
                 | "/api/v1/workspace/events"
-                | "/api/v1/folders"
+                | "/api/v1/assistants"
                 | "/api/v1/conversations"
                 | "/api/v1/search"
         )
@@ -1833,7 +1880,11 @@ fn lan_route_allowed(method: &Method, path: &str) -> bool {
 
     let segments: Vec<_> = path.trim_start_matches('/').split('/').collect();
     match segments.as_slice() {
-        ["api", "v1", "folders", id] => *method == Method::GET && !id.is_empty(),
+        ["api", "v1", "assistants", id, "summary"] => *method == Method::GET && !id.is_empty(),
+        ["api", "v1", "assistants", id, "conversations"] => {
+            matches!(*method, Method::GET | Method::POST) && !id.is_empty()
+        }
+        ["api", "v1", "assistants", id, "model"] => *method == Method::PATCH && !id.is_empty(),
         ["api", "v1", "conversations", id] => {
             matches!(*method, Method::GET | Method::PATCH) && !id.is_empty()
         }

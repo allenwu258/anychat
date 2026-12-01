@@ -1,3 +1,4 @@
+use crate::assistants::load_assistant;
 use anychat_core::{
     AssistantPreset, ChatPreferences, ChatPreferencesUpdate, ConversationRoute,
     ConversationRouteUpdate, Draft, DraftUpdate, GenerationParams, PresetUpdate, RunError,
@@ -5,7 +6,7 @@ use anychat_core::{
 use sqlx::{sqlite::SqliteRow, Row, SqliteConnection};
 use uuid::Uuid;
 
-use crate::workspace::{clean_label, load_conversation, require_folder, write_title_index};
+use crate::workspace::{clean_label, load_conversation, write_title_index};
 use crate::{
     runs::{bump_data_version, read_optional_id, run_storage_error},
     unix_time_millis, Infrastructure, MAX_RUN_TEXT_BYTES,
@@ -178,10 +179,9 @@ impl Infrastructure {
         update: ConversationRouteUpdate,
     ) -> Result<ConversationRoute, RunError> {
         if update.expected_version < 1
-            || (update.preset_id.flatten().is_some()
-                && (update.model_id.is_some()
-                    || update.system_prompt.is_some()
-                    || update.params.is_some()))
+            || update.assistant_id == Some(None)
+            || (update.expected_assistant_version.is_some()
+                && (update.assistant_id.is_some() || update.system_prompt.is_some()))
             || update.history_turn_limit.is_some_and(|limit| limit > 256)
             || update
                 .system_prompt
@@ -199,41 +199,34 @@ impl Infrastructure {
         if current.version != update.expected_version {
             return Err(RunError::VersionConflict);
         }
-        if update.archived == Some(true) && current.active_run.is_some() {
+        if (update.archived == Some(true) || update.assistant_id.is_some())
+            && current.active_run.is_some()
+        {
             return Err(RunError::RunActive);
         }
         let row = sqlx::query("SELECT system_prompt, params_json, history_turn_limit FROM conversations WHERE workspace_id = ? AND id = ?")
             .bind(workspace.to_string()).bind(id.to_string()).fetch_optional(write.connection()).await
             .map_err(run_storage_error)?.ok_or(RunError::NotFound)?;
-        let previous_model = current.model_id;
-        let previous_preset = current.preset_id;
-        let mut model_id = update.model_id.unwrap_or(previous_model);
-        let preset_id = update.preset_id.unwrap_or(previous_preset);
         let old_prompt: String = row.try_get("system_prompt").map_err(run_storage_error)?;
         let old_params: String = row.try_get("params_json").map_err(run_storage_error)?;
         let old_limit: u32 = row
             .try_get("history_turn_limit")
             .map_err(run_storage_error)?;
         let mut system_prompt = update.system_prompt.unwrap_or_else(|| old_prompt.clone());
-        let mut params_json = update
+        let params_json = update
             .params
             .map(|params| serde_json::to_string(&params))
             .transpose()
             .map_err(run_storage_error)?
             .unwrap_or_else(|| old_params.clone());
-        let applied = if let Some(preset_id) = update.preset_id.flatten() {
-            let selected = preset(write.connection(), workspace, preset_id).await?;
-            if let Some(default_model_id) = selected.default_model_id {
-                model_id = Some(default_model_id);
+        if let Some(expected) = update.expected_assistant_version {
+            let assistant = load_assistant(write.connection(), workspace, current.assistant.id)
+                .await
+                .map_err(workspace_error)?;
+            if assistant.summary.version != expected {
+                return Err(RunError::VersionConflict);
             }
-            system_prompt = selected.system_prompt;
-            params_json = serde_json::to_string(&selected.params).map_err(run_storage_error)?;
-            true
-        } else {
-            false
-        };
-        if model_id != previous_model {
-            validate_model(write.connection(), workspace, model_id).await?;
+            system_prompt = assistant.system_prompt;
         }
         let title = update
             .title
@@ -242,19 +235,19 @@ impl Infrastructure {
             .transpose()
             .map_err(workspace_error)?
             .unwrap_or(current.title.clone());
-        let folder_id = update.folder_id.unwrap_or(current.folder_id);
-        if folder_id != current.folder_id {
-            require_folder(write.connection(), workspace, folder_id)
+        let assistant_id = update
+            .assistant_id
+            .flatten()
+            .unwrap_or(current.assistant.id);
+        if assistant_id != current.assistant.id {
+            load_assistant(write.connection(), workspace, assistant_id)
                 .await
                 .map_err(workspace_error)?;
         }
         let pinned = update.pinned.unwrap_or(current.pinned);
         let archived = update.archived.unwrap_or(current.archived);
         let history_limit = update.history_turn_limit.unwrap_or(old_limit);
-        let changed = applied
-            || model_id != previous_model
-            || preset_id != previous_preset
-            || folder_id != current.folder_id
+        let changed = assistant_id != current.assistant.id
             || pinned != current.pinned
             || archived != current.archived
             || update.title.is_some()
@@ -263,10 +256,9 @@ impl Infrastructure {
             || history_limit != old_limit;
         if changed {
             let now = unix_time_millis().map_err(run_storage_error)?;
-            sqlx::query("UPDATE conversations SET model_id = ?, preset_id = ?, system_prompt = ?, params_json = ?, history_turn_limit = ?, title = ?, title_source = CASE WHEN ? THEN 'manual' ELSE title_source END, folder_id = ?, pinned = ?, archived_at = CASE WHEN ? THEN COALESCE(archived_at, ?) ELSE NULL END, version = version + 1, updated_at = ? WHERE id = ?")
-                .bind(model_id.map(|id| id.to_string())).bind(preset_id.map(|id| id.to_string()))
+            sqlx::query("UPDATE conversations SET system_prompt = ?, params_json = ?, history_turn_limit = ?, title = ?, title_source = CASE WHEN ? THEN 'manual' ELSE title_source END, assistant_id = ?, pinned = ?, archived_at = CASE WHEN ? THEN COALESCE(archived_at, ?) ELSE NULL END, version = version + 1, updated_at = ? WHERE id = ?")
                 .bind(system_prompt).bind(params_json).bind(history_limit).bind(&title).bind(update.title.is_some())
-                .bind(folder_id.map(|id| id.to_string())).bind(pinned).bind(archived).bind(now).bind(now)
+                .bind(assistant_id.to_string()).bind(pinned).bind(archived).bind(now).bind(now)
                 .bind(id.to_string()).execute(write.connection()).await.map_err(run_storage_error)?;
             if title != current.title {
                 write_title_index(write.connection(), id, &title, current.last_activity_at)
@@ -361,7 +353,7 @@ async fn draft(
     })
 }
 
-async fn preset(
+pub(crate) async fn preset(
     connection: &mut SqliteConnection,
     workspace: Uuid,
     id: Uuid,
@@ -397,7 +389,7 @@ async fn preferences(
     connection: &mut SqliteConnection,
     workspace: Uuid,
 ) -> Result<ChatPreferences, RunError> {
-    let row = sqlx::query("SELECT version, theme, send_shortcut, remote_enabled, default_model_id, updated_at FROM settings WHERE workspace_id = ?")
+    let row = sqlx::query("SELECT s.version, s.theme, s.send_shortcut, s.remote_enabled, a.model_id AS default_model_id, s.updated_at FROM settings s JOIN assistants a ON a.workspace_id = s.workspace_id AND a.is_default = 1 WHERE s.workspace_id = ?")
         .bind(workspace.to_string()).fetch_one(connection).await.map_err(run_storage_error)?;
     Ok(ChatPreferences {
         version: row.try_get("version").map_err(run_storage_error)?,
@@ -424,7 +416,7 @@ pub(crate) async fn validate_model(
     Ok(())
 }
 
-fn valid_text(value: &str) -> bool {
+pub(crate) fn valid_text(value: &str) -> bool {
     value.len() <= MAX_RUN_TEXT_BYTES && !value.contains('\0')
 }
 
@@ -438,7 +430,7 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let service = Infrastructure::open(temporary.path()).await.unwrap();
         let conversation = service
-            .create_conversation_in(Default::default())
+            .create_conversation_in(service.workspace_info().id, Default::default())
             .await
             .unwrap();
         let id = conversation.id;
@@ -452,6 +444,8 @@ mod tests {
             kind: "send".into(),
             client_request_id: Uuid::new_v4(),
             expected_conversation_version: conversation.version,
+            expected_assistant_id: None,
+            expected_assistant_model_revision: None,
             expected_provider_revision: None,
             expected_model_route_revision: None,
             model_id: None,
@@ -484,6 +478,8 @@ mod tests {
                     kind: "send".into(),
                     client_request_id: Uuid::new_v4(),
                     expected_conversation_version: version,
+                    expected_assistant_id: None,
+                    expected_assistant_model_revision: None,
                     expected_provider_revision: None,
                     expected_model_route_revision: None,
                     model_id: None,
@@ -497,7 +493,7 @@ mod tests {
         assert_eq!(service.get_draft(id).await.unwrap().body, latest.body);
         service.stop_run(second.run_id).await.unwrap();
         let empty = service
-            .create_conversation_in(Default::default())
+            .create_conversation_in(service.workspace_info().id, Default::default())
             .await
             .unwrap();
         let direct = service
@@ -507,6 +503,8 @@ mod tests {
                     kind: "send".into(),
                     client_request_id: Uuid::new_v4(),
                     expected_conversation_version: empty.version,
+                    expected_assistant_id: None,
+                    expected_assistant_model_revision: None,
                     expected_provider_revision: None,
                     expected_model_route_revision: None,
                     model_id: None,
@@ -522,83 +520,5 @@ mod tests {
             Err(RunError::DraftConflict(draft)) if draft.version == 1 && draft.body.is_empty())
         );
         service.stop_run(direct.run_id).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn applying_a_preset_copies_configuration_and_deletion_only_clears_its_reference() {
-        let temporary = tempfile::tempdir().unwrap();
-        let service = Infrastructure::open(temporary.path()).await.unwrap();
-        assert!(service.list_presets().await.unwrap()[0].builtin);
-        let conversation = service
-            .create_conversation_in(Default::default())
-            .await
-            .unwrap();
-        let initial = service
-            .save_preset(
-                None,
-                PresetUpdate {
-                    expected_version: None,
-                    name: Some("文档助手".into()),
-                    system_prompt: Some("简洁回答".into()),
-                    default_model_id: None,
-                    params: Some(GenerationParams {
-                        max_output_tokens: Some(512),
-                        temperature: Some(0.4),
-                    }),
-                },
-            )
-            .await
-            .unwrap();
-        service
-            .set_conversation_route(
-                conversation.id,
-                ConversationRouteUpdate {
-                    expected_version: conversation.version,
-                    model_id: None,
-                    preset_id: Some(Some(initial.id)),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        let modified = service
-            .save_preset(
-                Some(initial.id),
-                PresetUpdate {
-                    expected_version: Some(initial.version),
-                    name: None,
-                    system_prompt: Some("详细回答".into()),
-                    default_model_id: None,
-                    params: None,
-                },
-            )
-            .await
-            .unwrap();
-        let context = service
-            .get_conversation_context(conversation.id)
-            .await
-            .unwrap();
-        assert_eq!(context.system_prompt, "简洁回答");
-        assert_eq!(context.params.temperature, Some(0.4));
-        service
-            .delete_preset(initial.id, modified.version)
-            .await
-            .unwrap();
-        assert_eq!(
-            service
-                .get_conversation(conversation.id)
-                .await
-                .unwrap()
-                .preset_id,
-            None
-        );
-        assert_eq!(
-            service
-                .get_conversation_context(conversation.id)
-                .await
-                .unwrap()
-                .system_prompt,
-            "简洁回答"
-        );
     }
 }

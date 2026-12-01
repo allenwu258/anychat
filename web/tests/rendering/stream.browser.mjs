@@ -10,6 +10,7 @@ export async function startRun(fixture, conversation, text) {
   return request('/conversations/' + conversation.id + '/runs', 'POST', {
     kind: 'send', clientRequestId: randomUUID(), text,
     expectedConversationVersion: current.version, modelId: model.id,
+    expectedAssistantId: current.assistant.id, expectedAssistantModelRevision: current.assistant.modelRevision,
     expectedProviderRevision: route.providerRevision, expectedModelRouteRevision: route.modelRouteRevision,
   });
 }
@@ -50,7 +51,7 @@ async function* events(fixture, runId) {
 
 export async function verifyStreamRecovery(fixture, tlsAddress) {
   const { browser, request, origin } = fixture;
-  const conversation = await request('/conversations', 'POST', {});
+  const conversation = await fixture.createConversation();
   const prompt = '验证双通道断线恢复';
   const { runId } = await startRun(fixture, conversation, prompt);
   const stream = await fixture.stage(prompt);

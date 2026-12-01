@@ -6,6 +6,12 @@
 
 桌面需要 Microsoft Edge WebView2 Evergreen Runtime。联网时，从微软下载并运行 Evergreen Bootstrapper。离线时，提前下载 Evergreen Standalone Installer 的 **x64** 版，将安装程序拷贝到目标机安装。安装后重新打开 AnyChat。服务模式使用 Edge 或 Chrome，并可独立运行于未安装 WebView2 Runtime 的主机。 [微软 WebView2 下载](https://developer.microsoft.com/microsoft-edge/webview2/#download-section)
 
+## 助手与会话
+
+从侧栏的「助手」选择或添加助手，然后在「会话」页新建会话。助手的系统提示词会在创建时复制到新会话。顶栏选择的模型用于该助手下所有会话的后续生成，历史回答各自显示生成时所用的模型。
+
+旧版根级会话在升级时归入「默认助手」。原有文件夹各自升级为助手，保留其旧目录路径。助手模型从最近会话最新一轮的生成记录确定。备份导出采用 JSON v3，仍可恢复 v1 或 v2 的备份。
+
 ## 工作区与升级
 
 默认工作区在 `%LOCALAPPDATA%\AnyChat\workspace`。升级前结束桌面与服务进程，再用新版本打开。若 SQLite 有待执行的迁移，应用会先将数据库在线复制至工作区的 `migration-backups` 子目录。副本包含已提交到 WAL 的数据、凭据槽引用和完整历史，请按工作区数据保管。系统凭据由当前 Windows 用户的凭据库管理。

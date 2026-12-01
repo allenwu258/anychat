@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useState } from 'react';
-import { api, ConversationTurn, RunContext } from './api';
+import { api, Assistant, AssistantSummary, ConversationSummary, ConversationTurn, RunContext } from './api';
 
 type ConversationContext = {
   version: number;
@@ -8,7 +8,7 @@ type ConversationContext = {
   params: { maxOutputTokens?: number; temperature?: number };
 };
 
-export function ContextSettings({ conversationId, epoch, onSaved }: { conversationId: string; epoch: string; onSaved: (version: number) => void }) {
+export function ContextSettings({ conversationId, assistant, epoch, onSaved }: { conversationId: string; assistant: AssistantSummary; epoch: string; onSaved: (version: number) => void }) {
   const [settings, setSettings] = useState<ConversationContext | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -43,6 +43,23 @@ export function ContextSettings({ conversationId, epoch, onSaved }: { conversati
     }
   }
 
+  async function applyAssistantPrompt() {
+    if (!settings || saving) return;
+    setSaving(true);
+    setError('');
+    try {
+      const current = await api<Assistant>('/api/v1/assistants/' + assistant.id, epoch);
+      if (!window.confirm('将此会话的系统提示词替换为「' + current.name + '」的当前提示词？')) return;
+      const updated = await api<ConversationSummary>('/api/v1/conversations/' + conversationId, epoch, {
+        method: 'PATCH',
+        body: JSON.stringify({ expectedVersion: settings.version, expectedAssistantVersion: current.version }),
+      });
+      onSaved(updated.version);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '无法应用助手提示词。');
+    } finally { setSaving(false); }
+  }
+
   if (!settings) return <p role={error ? 'alert' : 'status'}>{error || '正在读取对话设置…'}</p>;
   return (
     <form className="context-settings-form" onSubmit={(event) => void save(event)}>
@@ -51,6 +68,7 @@ export function ContextSettings({ conversationId, epoch, onSaved }: { conversati
       <label>历史问答轮数上限<input type="number" min={0} max={256} required value={Number.isNaN(settings.historyTurnLimit) ? '' : settings.historyTurnLimit} onChange={(event) => setSettings({ ...settings, historyTurnLimit: event.target.valueAsNumber })} /></label>
       <label>输出 token 上限<input type="number" min={1} max={65536} placeholder="留空使用协议默认" value={settings.params.maxOutputTokens ?? ''} onChange={(event) => setSettings({ ...settings, params: { ...settings.params, maxOutputTokens: event.target.value ? event.target.valueAsNumber : undefined } })} /></label>
       <label>温度（Ollama / Gemini）<input type="number" min={0} max={2} step={0.01} placeholder="自动" value={settings.params.temperature ?? ''} onChange={(event) => setSettings({ ...settings, params: { ...settings.params, temperature: event.target.value ? event.target.valueAsNumber : undefined } })} /></label>
+      <button type="button" className="text-button" disabled={saving} onClick={() => void applyAssistantPrompt()}>应用助手提示词</button>
       <button type="submit" className="text-button" disabled={saving}>{saving ? '保存中…' : '保存设置'}</button>
     </form>
   );

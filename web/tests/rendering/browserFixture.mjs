@@ -108,6 +108,12 @@ export async function withBrowserFixture(launcher, options, exercise) {
       expectedProviderVersion: provider.version, upstreamId: 'fixture:latest', displayName: 'Renderer fixture',
     });
     assert.equal((await request('/models/' + model.id + '/test', 'POST', {})).status, 'passed');
+    const { items: assistants } = await request('/assistants');
+    const owner = assistants.find((item) => item.isDefault);
+    const assistant = await request('/assistants/' + owner.id + '/model', 'PATCH', {
+      modelId: model.id, expectedModelRevision: owner.modelRevision,
+    });
+    const createConversation = () => request('/assistants/' + assistant.id + '/conversations', 'POST', {});
     browser = await chromium.launch({
       ...(options.executablePath ? { executablePath: options.executablePath } : { channel: 'msedge' }),
       headless: true, args: ['--no-proxy-server'],
@@ -117,7 +123,7 @@ export async function withBrowserFixture(launcher, options, exercise) {
       return childExit;
     };
     await exercise({
-      browser, request, session, origin, model, pair, stopService, authenticate,
+      browser, request, session, origin, provider, model, assistant, createConversation, pair, stopService, authenticate,
       revoke: () => child.stdin.write('revoke\n'),
       stage: async (input) => {
         const stream = await until(() => streams.get(input), 'Upstream did not receive the fixture prompt');

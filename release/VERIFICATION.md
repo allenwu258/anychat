@@ -6,7 +6,7 @@
 
 ```powershell
 ./scripts/build-windows-release.ps1 -CertificateThumbprint '<thumbprint>'
-./scripts/verify-windows-release.ps1 -Archive target/windows-release/AnyChat-0.1.1-windows-x64.zip -Desktop -RequireSignature
+./scripts/verify-windows-release.ps1 -Archive target/windows-release/AnyChat-0.1.2-windows-x64.zip -Desktop -RequireSignature
 ```
 
 在本地 Windows 主机运行发布脚本。构建脚本生成候选 ZIP 和 SHA-256 校验文件，验证脚本将 `verification.json` 写到候选 ZIP 所在目录。验签检查 Windows 信任链和 RFC 3161 时间戳。
@@ -27,7 +27,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 
 - `-Rendering` 执行流式 Markdown、思考与正文双通道、断线快照续接、旧客户端正文投影、Mermaid、HTML 沙箱及故障回退。`-RenderingPerformance` 同时采样渲染性能。`-BrowserExecutable` 可指定 Chromium 系浏览器路径。
 - `-RenderingTlsAddress` 指定本机测试网卡的 IPv4 地址。自动测试通过 OpenSSL 为该地址生成临时证书，并在同机的另一浏览器会话验证 LAN 配对、共同观察和撤销。双机测试使用第二台物理设备和受信任证书，按发布候选表操作。
-- `-PreviousArchive` 接受思考字段迁移前的 Windows 候选包。脚本先用旧程序创建一次性工作区，再用候选程序升级。脚本最后复制迁移自动保存的 SQLite 副本到另一个一次性工作区，并用旧程序读取原会话和草稿。
+- `-PreviousArchive` 接受助手迁移前的 Windows 候选包。脚本用旧程序创建包含嵌套文件夹、根级会话、回答及草稿的工作区，再验证升级后的助手归属和模型、旧 JSON 恢复，以及旧程序打开升级前的 SQLite 副本。
 - 渲染性能记录 64 KiB Markdown 的 20 次暖态 SSE 到正文呈现 p95、200 KiB 代码、接近 512 KiB 的思考、百轮历史、主线程长任务和 HTML 可见耗时。Mermaid 分别记录 Worker 启动及 WASM 加载、布局请求往返和图表解码。暖态正文目标为 100 毫秒，重型作业的暖态目标为 2 秒内完成或回退。Worker 内存报告采样时的 V8 堆和 backing storage 最大值，对进程常驻内存和瞬时峰值需另行测量。
 
 ## 发布候选记录
