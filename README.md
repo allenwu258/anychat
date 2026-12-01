@@ -34,7 +34,7 @@ cargo run -p anychat-launcher -- --help
 ```powershell
 pnpm install --frozen-lockfile
 ./scripts/build-windows-release.ps1
-./scripts/verify-windows-release.ps1 -Archive target/windows-release/AnyChat-0.1.0-windows-x64-unsigned.zip -Desktop
+./scripts/verify-windows-release.ps1 -Archive target/windows-release/AnyChat-0.1.1-windows-x64-unsigned.zip -Desktop
 ```
 
 发布脚本将同一次 Web 构建编入 `anychat.exe` 和 `anychat-launcher.exe`，生成 ZIP 和 SHA-256 文件。桌面检查需在有 WebView2 的交互式 Windows 会话执行。省略 `-Desktop` 可运行服务验证。 [Windows 使用说明](release/WINDOWS.md) · [发布验证](release/VERIFICATION.md)

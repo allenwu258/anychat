@@ -6,7 +6,7 @@
 
 ```powershell
 ./scripts/build-windows-release.ps1 -CertificateThumbprint '<thumbprint>'
-./scripts/verify-windows-release.ps1 -Archive target/windows-release/AnyChat-0.1.0-windows-x64.zip -Desktop -RequireSignature
+./scripts/verify-windows-release.ps1 -Archive target/windows-release/AnyChat-0.1.1-windows-x64.zip -Desktop -RequireSignature
 ```
 
 在本地 Windows 主机运行发布脚本。构建脚本生成候选 ZIP 和 SHA-256 校验文件，验证脚本将 `verification.json` 写到候选 ZIP 所在目录。验签检查 Windows 信任链和 RFC 3161 时间戳。
