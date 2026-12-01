@@ -2,21 +2,25 @@ import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { readFile } from 'node:fs/promises';
+import { copyFile, mkdir, readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
+import { parseArgs } from 'node:util';
 
-const [bundle, data, ...options] = process.argv.slice(2);
+const { positionals: [bundle, data], values: options } = parseArgs({
+  allowPositionals: true,
+  options: { desktop: { type: 'boolean' }, performance: { type: 'boolean' }, 'previous-bundle': { type: 'string' } },
+});
 assert(bundle && data);
 const launcher = join(bundle, 'anychat-launcher.exe');
-const args = ['--mode', 'service', '--data-dir', data, '--frontend-bind', 'loopback',
+const serviceArgs = (directory) => ['--mode', 'service', '--data-dir', directory, '--frontend-bind', 'loopback',
   '--backend-port', 'auto', '--frontend-port', 'auto'];
 const processes = new Set();
 const tests = [];
 
-function startLauncher(arguments_) {
-  const child = spawn(launcher, arguments_, { windowsHide: true });
+function startLauncher(arguments_, executable = launcher) {
+  const child = spawn(executable, arguments_, { windowsHide: true });
   const ready = performance.now();
   processes.add(child);
   child.stdin.on('error', () => {});
@@ -50,8 +54,8 @@ function startLauncher(arguments_) {
   return { child, ready, exited, line };
 }
 
-async function service() {
-  const running = startLauncher(args);
+async function service(directory = data, executable = launcher) {
+  const running = startLauncher(serviceArgs(directory), executable);
   const [, origin] = await running.line(/^本机管理入口: (http:\/\/127\.0\.0\.1:\d+)$/);
   const paired = running.line(/^http:\/\/127\.0\.0\.1:\d+\/#ticket=([^\s]+)$/);
   running.child.stdin.write('pair local\n');
@@ -119,6 +123,94 @@ async function recoverAfterCrash(serviceBeforeCrash, conversation) {
   assert.equal(run.text, '');
   assert.deepEqual(run.reasoning, observed.reasoning);
   await recovered.stop();
+}
+
+async function completeRun(request, conversation, text) {
+  const { runId } = await request('/conversations/' + conversation.id + '/runs', 'POST', {
+    kind: 'send', text, clientRequestId: randomUUID(),
+    expectedConversationVersion: conversation.version,
+  });
+  const deadline = performance.now() + 8_000;
+  let full;
+  do {
+    full = await request('/runs/' + runId);
+    if (!['queued', 'running'].includes(full.state)) break;
+    await delay(25);
+  } while (performance.now() < deadline);
+  assert.equal(full.state, 'succeeded');
+  assert(full.text.includes(text));
+  return full;
+}
+
+async function verifyCompletedRun({ request }) {
+  const conversation = await request('/conversations', 'POST', { title: '完整思考验收' });
+  const full = await completeRun(request, conversation, '发布版完整运行');
+  const { runId } = full;
+  assert.equal(full.reasoning.text, '本地模拟思考。');
+  assert(full.answerStartedAt >= full.reasoning.endedAt);
+  assert(full.reasoning.endedAt >= full.reasoning.startedAt);
+  const turns = await request('/conversations/' + conversation.id + '/turns');
+  const summary = turns.items[0].runs.find((item) => item.runId === runId);
+  assert.equal(summary.revision, full.revision);
+  assert.equal(summary.text, full.text);
+  assert.equal(summary.reasoning.text, undefined);
+  const backup = await request('/backup');
+  assert.equal(backup.formatVersion, 2);
+  const saved = backup.workspace.runs.find((item) => item.id === runId);
+  assert.equal(saved.body, full.text);
+  assert.equal(saved.revision, full.revision);
+  assert.equal(saved.reasoning.text, full.reasoning.text);
+  assert.equal(saved.reasoning.answerStartedAt, full.answerStartedAt);
+}
+
+async function verifyRollback(previousBundle) {
+  const previous = join(previousBundle, 'anychat-launcher.exe');
+  const upgradeData = join(data, 'upgrade');
+  const workspace = join(upgradeData, 'workspace');
+  const original = await service(upgradeData, previous);
+  const conversation = await original.request('/conversations', 'POST', { title: '迁移回退验收' });
+  const answerQuery = '迁移回退历史标记';
+  const history = await completeRun(original.request, conversation, answerQuery);
+  const encodedQuery = '/search?q=' + encodeURIComponent(answerQuery);
+  const checkHistory = async ({ request }) => {
+    const run = await request('/runs/' + history.runId);
+    assert.equal(run.state, 'succeeded');
+    assert.equal(run.revision, history.revision);
+    assert.equal(run.text, history.text);
+    const hits = await request(encodedQuery);
+    assert(hits.items.some((hit) => hit.runId === history.runId));
+  };
+  const expected = '升级前草稿';
+  await original.request('/conversations/' + conversation.id + '/draft', 'PUT', { expectedVersion: 0, body: expected });
+  const before = await original.request('/backup');
+  assert.equal(before.formatVersion, 1, 'Previous release must predate the reasoning migration');
+  await original.stop();
+
+  const upgraded = await service(upgradeData);
+  assert.equal(upgraded.session.workspaceId, original.session.workspaceId);
+  await checkHistory(upgraded);
+  const upgradedBackup = await upgraded.request('/backup');
+  assert.equal(upgradedBackup.formatVersion, 2);
+  assert.equal(upgradedBackup.workspace.drafts.find((draft) => draft.conversationId === conversation.id).body, expected);
+  await upgraded.stop();
+
+  const copies = join(workspace, 'migration-backups');
+  const [copy, ...extra] = await readdir(copies);
+  assert.match(copy, /^before-v\d+-.*\.sqlite3$/);
+  assert.deepEqual(extra, []);
+  const rollbackData = join(data, 'rollback');
+  await mkdir(join(rollbackData, 'workspace'), { recursive: true });
+  await copyFile(join(copies, copy), join(rollbackData, 'workspace', 'anychat.sqlite3'));
+  const rolledBack = await service(rollbackData, previous);
+  assert.equal(rolledBack.session.workspaceId, original.session.workspaceId);
+  await checkHistory(rolledBack);
+  const restored = await rolledBack.request('/backup');
+  assert.equal(restored.formatVersion, 1);
+  assert.deepEqual(restored.workspace.conversations, before.workspace.conversations);
+  assert.deepEqual(restored.workspace.drafts, before.workspace.drafts);
+  await rolledBack.stop();
+  return { originalFormat: before.formatVersion, upgradedFormat: upgradedBackup.formatVersion,
+    rollbackFormat: restored.formatVersion, historyAndSearch: true, copy };
 }
 
 async function benchmark() {
@@ -233,13 +325,15 @@ try {
   const before = await first.request('/backup');
   assert.equal(before.formatVersion, 2);
   assert.equal(before.workspace.drafts[0].body, '跨模式草稿');
-  const conflict = startLauncher(args);
+  await verifyCompletedRun(first);
+  tests.push('completed reasoning and answer agree across full snapshot, history and v2 backup');
+  const conflict = startLauncher(serviceArgs(data));
   assert.equal(await conflict.exited, 1);
   assert.equal(await readFile(join(data, 'launcher.ini'), 'utf8').then((ini) => ini.includes('backend_port_mode=auto')), true);
   await first.stop();
   tests.push('loopback startup, pairing, embedded Web, backup and exclusive workspace lock');
 
-  if (options.includes('--desktop')) {
+  if (options.desktop) {
     await desktopRoundTrip();
     tests.push('service to desktop, launcher opens the packaged WebView, desktop closes normally');
   }
@@ -253,9 +347,11 @@ try {
   tests.push('workspace reopening keeps draft, identity and search projection');
   await recoverAfterCrash(reopened, conversation);
   tests.push('forced exit preserves checkpointed reasoning and recovers an interrupted run');
-  const performance = options.includes('--performance') ? await benchmark() : undefined;
+  const rollback = options['previous-bundle'] ? await verifyRollback(options['previous-bundle']) : undefined;
+  if (rollback) tests.push('previous release reopens the pre-migration copy after upgrading a disposable workspace');
+  const performance = options.performance ? await benchmark() : undefined;
   console.log(JSON.stringify({ tests, serviceStartupMs: [first.startMs, reopened.startMs],
-    desktop: options.includes('--desktop'), performance }));
+    desktop: !!options.desktop, performance, rollback }));
 } finally {
   for (const child of processes) child.kill();
 }

@@ -4,7 +4,12 @@ param(
     [Parameter(Mandatory)] [string] $Archive,
     [switch] $RequireSignature,
     [switch] $Desktop,
-    [switch] $Performance
+    [switch] $Performance,
+    [switch] $Rendering,
+    [switch] $RenderingPerformance,
+    [string] $RenderingTlsAddress,
+    [string] $BrowserExecutable,
+    [string] $PreviousArchive
 )
 
 $ErrorActionPreference = 'Stop'
@@ -38,8 +43,13 @@ try {
     $arguments = @((Join-Path $PSScriptRoot 'smoke-windows-release.mjs'), $bundle, $data)
     if ($Desktop) { $arguments += '--desktop' }
     if ($Performance) { $arguments += '--performance' }
+    if ($PreviousArchive) {
+        $previous = Join-Path $stage.FullName 'previous-package'
+        Expand-Archive -LiteralPath (Resolve-Path -LiteralPath $PreviousArchive).Path -DestinationPath $previous
+        $arguments += @('--previous-bundle', $previous)
+    }
     $smoke = node @arguments | ConvertFrom-Json
-    [ordered]@{
+    $report = [ordered]@{
         windows = [Environment]::OSVersion.Version.ToString()
         version = $manifest.version
         commit = $manifest.commit
@@ -47,7 +57,16 @@ try {
         archiveSha256 = $actual
         signed = $manifest.signed
         smoke = $smoke
-    } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path (Split-Path -Parent $Archive) 'verification.json') -Encoding utf8
+    }
+    if ($Rendering -or $RenderingPerformance -or $RenderingTlsAddress -or $BrowserExecutable) {
+        $renderingArguments = @((Join-Path $PSScriptRoot '../web/tests/rendering/checkRelease.mjs'), $bundle)
+        if ($Desktop) { $renderingArguments += '--desktop' }
+        if ($RenderingPerformance) { $renderingArguments += '--performance' }
+        if ($RenderingTlsAddress) { $renderingArguments += @('--tls-address', $RenderingTlsAddress) }
+        if ($BrowserExecutable) { $renderingArguments += @('--browser-exe', $BrowserExecutable) }
+        $report.rendering = node @renderingArguments | ConvertFrom-Json
+    }
+    $report | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path (Split-Path -Parent $Archive) 'verification.json') -Encoding utf8
     Write-Host "Verified $(Split-Path -Leaf $Archive)"
 } finally {
     # This directory was allocated solely for the current verification.

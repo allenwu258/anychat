@@ -7,7 +7,7 @@ import { HtmlBlockCard } from './HtmlBlockCard';
 import { MermaidBlock } from './MermaidBlock';
 import { collectFences } from './fences';
 import type { FenceBlock } from './fences';
-import { markdownPlugins, markdownUrl } from './markdown';
+import { markdownPlugins, markdownUrl, streamingParagraphChunks } from './markdown';
 import './rendering.css';
 
 type MarkdownRole = 'user' | 'answer' | 'reasoning';
@@ -75,23 +75,41 @@ const components: ComponentProps<typeof Markdown>['components'] = {
   h2: MarkdownHeading,
 };
 
+const MarkdownContent = memo(function MarkdownContent({ messageId, source, streaming, prefix }: {
+  messageId: string; source: string; streaming: boolean; prefix: string;
+}) {
+  const fences = useMemo(() => collectFences(messageId, source, streaming), [messageId, source, streaming]);
+
+  return <BlockContext.Provider value={fences}>
+    <Markdown skipHtml remarkPlugins={markdownPlugins} components={components} urlTransform={markdownUrl}
+      remarkRehypeOptions={{ clobberPrefix: prefix, footnoteLabel: '脚注', footnoteLabelProperties: { className: ['visually-hidden'] } }}>
+      {source}
+    </Markdown>
+  </BlockContext.Provider>;
+});
+
 const MarkdownDocument = memo(function MarkdownDocument({
   messageId, role, source, streaming,
 }: ChatMarkdownProps & { streaming: boolean }) {
   const prefix = 'anychat-footnote-' + useId() + '-';
-  const fences = useMemo(() => collectFences(messageId, source, streaming), [messageId, source, streaming]);
+  const chunks = streaming ? streamingParagraphChunks(source) : undefined;
 
   return <div className="markdown-body" data-role={role}>
-    <BlockContext.Provider value={fences}>
-      <FootnotePrefix.Provider value={prefix}>
-        <Markdown skipHtml remarkPlugins={markdownPlugins} components={components} urlTransform={markdownUrl}
-          remarkRehypeOptions={{ clobberPrefix: prefix, footnoteLabel: '脚注', footnoteLabelProperties: { className: ['visually-hidden'] } }}>
-          {source}
-        </Markdown>
-      </FootnotePrefix.Provider>
-    </BlockContext.Provider>
+    <FootnotePrefix.Provider value={prefix}>
+      {chunks ? chunks.map((chunk, index) => (
+        <MarkdownChunk key={index} source={chunk} index={index} messageId={messageId} prefix={prefix} />
+      )) : <MarkdownContent messageId={messageId} source={source} streaming={streaming} prefix={prefix} />}
+    </FootnotePrefix.Provider>
   </div>;
 });
+
+function MarkdownChunk({ source, index, messageId, prefix }: {
+  source: string; index: number; messageId: string; prefix: string;
+}) {
+  return <>{index > 0 ? '\n' : null}
+    <MarkdownContent messageId={messageId} source={source} streaming prefix={prefix} />
+  </>;
+}
 
 export const ChatMarkdown = memo(function ChatMarkdown({ messageId, role, source, streaming = false }: ChatMarkdownProps) {
   const [frame, setFrame] = useState({ messageId, source });

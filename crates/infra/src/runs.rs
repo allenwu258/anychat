@@ -1560,6 +1560,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejected_output_writes_leave_the_live_snapshot_retryable() {
+        let temporary = tempfile::tempdir().unwrap();
+        let service = Infrastructure::open(temporary.path()).await.unwrap();
+        let conversation = service
+            .create_conversation_in(Default::default())
+            .await
+            .unwrap();
+        let turn_id = Uuid::new_v4();
+        let run_id = Uuid::new_v4();
+        let mut write = service.begin_write().await.unwrap();
+        sqlx::query("INSERT INTO turns (id, conversation_id, turn_no, user_text, created_at) VALUES (?, ?, 1, 'fixture', 1)")
+            .bind(turn_id.to_string())
+            .bind(conversation.id.to_string())
+            .execute(write.connection())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO runs (id, conversation_id, turn_id, attempt_no, client_request_id, request_kind, request_digest, prepared_call_json, system_prompt, input_plan_json, created_at, updated_at) VALUES (?, ?, ?, 1, ?, 'send', ?, '{}', '', '{}', 1, 1)")
+            .bind(run_id.to_string())
+            .bind(conversation.id.to_string())
+            .bind(turn_id.to_string())
+            .bind(Uuid::new_v4().to_string())
+            .bind("a".repeat(64))
+            .execute(write.connection())
+            .await
+            .unwrap();
+        write.commit().await.unwrap();
+        let mut events = service.run_sender(run_id).subscribe();
+        let started = service
+            .start_run(run_id, None, &CancellationToken::new())
+            .await
+            .unwrap()
+            .unwrap();
+        let thought = service
+            .append_reasoning_chunk(
+                run_id,
+                started,
+                anychat_core::ReasoningKind::Thinking,
+                "思考原文",
+            )
+            .unwrap();
+        assert_eq!(events.try_recv().unwrap().revision, started);
+        assert_eq!(events.try_recv().unwrap().revision, thought);
+
+        sqlx::query("CREATE TRIGGER reject_checkpoint BEFORE UPDATE OF reasoning ON runs WHEN new.state = 'running' BEGIN SELECT RAISE(ABORT, 'checkpoint rejected'); END")
+            .execute(service.pool()).await.unwrap();
+        assert!(matches!(
+            service.append_run_chunk(run_id, thought, "正式回答").await,
+            Err(RunError::Storage(_))
+        ));
+        let persisted = service.read_persisted_snapshot(run_id).await.unwrap();
+        assert_eq!(persisted.revision, started);
+        assert!(persisted.output.reasoning.is_none());
+        let live = service.get_run(run_id).await.unwrap();
+        assert_eq!(live.revision, thought);
+        assert!(live.text.is_empty());
+        assert!(live.output.answer_started_at.is_none());
+        assert_eq!(
+            live.output.reasoning.unwrap().text.as_deref(),
+            Some("思考原文")
+        );
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        sqlx::query("DROP TRIGGER reject_checkpoint")
+            .execute(service.pool())
+            .await
+            .unwrap();
+
+        let answer = service
+            .append_run_chunk(run_id, thought, "正式回答")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(events.try_recv().unwrap().revision, answer);
+        sqlx::query("CREATE TRIGGER reject_index BEFORE INSERT ON search_documents WHEN new.kind = 'assistant' BEGIN SELECT RAISE(ABORT, 'terminal index rejected'); END")
+            .execute(service.pool()).await.unwrap();
+        assert!(matches!(
+            service
+                .finish_run(run_id, "succeeded", Some(("stop", None)), None)
+                .await,
+            Err(RunError::Storage(_))
+        ));
+        let persisted = service.read_persisted_snapshot(run_id).await.unwrap();
+        assert_eq!(persisted.state, "running");
+        assert_eq!(persisted.revision, thought);
+        assert!(persisted.text.is_empty());
+        assert_eq!(
+            persisted.output.reasoning.unwrap().text.as_deref(),
+            Some("思考原文")
+        );
+        let history = service
+            .page_turns(conversation.id, Default::default())
+            .await
+            .unwrap();
+        assert!(history.page.items[0].selected_run_id.is_none());
+        let live = service.get_run(run_id).await.unwrap();
+        assert_eq!(live.revision, answer);
+        assert_eq!(live.text, "正式回答");
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        sqlx::query("DROP TRIGGER reject_index")
+            .execute(service.pool())
+            .await
+            .unwrap();
+
+        let terminal = service
+            .finish_run(run_id, "succeeded", Some(("stop", None)), None)
+            .await
+            .unwrap();
+        assert_eq!(terminal.revision, answer + 1);
+        let event = events.try_recv().unwrap();
+        assert_eq!(event.revision, terminal.revision);
+        assert!(matches!(event.kind, RunEventKind::Terminal { .. }));
+        let history = service
+            .page_turns(conversation.id, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(history.page.items[0].selected_run_id, Some(run_id));
+        let summary = &history.page.items[0].runs[0];
+        assert_eq!(summary.text, terminal.text);
+        assert_eq!(summary.revision, terminal.revision);
+        assert!(summary.output.reasoning.as_ref().unwrap().text.is_none());
+        assert_eq!(
+            terminal.output.reasoning.unwrap().text.as_deref(),
+            Some("思考原文")
+        );
+    }
+
+    #[tokio::test]
     async fn accepted_run_is_idempotent_and_persists_a_single_successful_answer() {
         let temporary = tempfile::tempdir().unwrap();
         let service = Infrastructure::open(&temporary.path().join("workspace"))

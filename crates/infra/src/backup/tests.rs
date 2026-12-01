@@ -176,11 +176,30 @@ async fn backup_round_trips_records_across_workspaces_and_sanitizes_active_calls
     for run in legacy["workspace"]["runs"].as_array_mut().unwrap() {
         run.as_object_mut().unwrap().remove("reasoning");
     }
-    let legacy_preview = target
-        .preview_restore(owner(&target), upload(&legacy))
+    let legacy_target = Infrastructure::open(&root.path().join("legacy-target"))
+        .await
+        .unwrap();
+    let legacy_session = owner(&legacy_target);
+    let legacy_preview = legacy_target
+        .preview_restore(legacy_session, upload(&legacy))
         .await
         .unwrap();
     assert_eq!(legacy_preview.format_version, 1);
+    legacy_target
+        .commit_restore(legacy_session, command(&legacy_preview))
+        .await
+        .unwrap();
+    let legacy_export = export(&legacy_target).await;
+    let legacy_run = legacy_export["workspace"]["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|run| run["id"] == selected)
+        .unwrap();
+    let source_run = runs.iter().find(|run| run["id"] == selected).unwrap();
+    assert_eq!(legacy_run["body"], source_run["body"]);
+    assert_eq!(legacy_run["revision"], source_run["revision"]);
+    assert!(legacy_run["reasoning"].is_null());
     let active_session = owner(&source);
     let active_preview = source
         .preview_restore(active_session, upload(&backup))
